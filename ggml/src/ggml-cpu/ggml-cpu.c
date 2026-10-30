@@ -3179,15 +3179,24 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t DV = node->src[2]->ne[0];
 
                         // Tiled flash attention scratch (tile sizes defined in common.h)
-                        // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + padding
-                        size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK)*n_tasks;
+                        // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + K_row + padding
+                        size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK + DK)*n_tasks;
 
                         // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
-                        // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
+                        // Per-thread: VKQ accumulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
+                        // The AVX512 decode kernel also needs a group scratch, see ggml_fa_decode_avx512_wdata_floats() in ops.cpp
                         size_t n_chunks = n_tasks;
-                        size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
+                        size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV + 160));
 
-                        cur += MAX(prefill, decode);
+                        // grouped-query decode keeps one Q/state slot per query head of a KV head
+                        const int64_t n_kv_heads = node->src[1]->ne[2];
+                        const int64_t rk2 = (n_kv_heads > 0 && neq2 % n_kv_heads == 0) ? neq2/n_kv_heads : 1;
+                        size_t decode_gqa = 0;
+                        if (rk2 > 1) {
+                            decode_gqa = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV + 160 + rk2*(DK + DV + 2)));
+                        }
+
+                        cur += MAX(MAX(prefill, decode), decode_gqa);
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {
