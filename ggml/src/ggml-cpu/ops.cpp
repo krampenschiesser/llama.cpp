@@ -10155,6 +10155,76 @@ static bool ggml_flash_attn_ext_can_decode_avx512(const ggml_tensor * q, const g
 // softmax step, and an f32 output accumulator in zmm registers.
 
 // compute the score of n (<= 16) KV rows against one query head
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+
+// 16 bytes of q4_0 nibbles -> 32 unsigned bytes (value + 8), in element order
+static inline __m256i ggml_fa_unpack_q4_0_u8(const uint8_t * qs) {
+    const __m128i x  = _mm_loadu_si128((const __m128i *) qs);
+    const __m128i m  = _mm_set1_epi8(0x0F);
+    const __m128i lo = _mm_and_si128(x, m);
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(x, 4), m);
+    return _mm256_set_m128i(hi, lo);
+}
+
+// 16 bytes of iq4_nl nibbles -> 32 unsigned bytes (table value + 128), in element order
+static inline __m256i ggml_fa_unpack_iq4_nl_u8(const uint8_t * qs) {
+    const __m128i x  = _mm_loadu_si128((const __m128i *) qs);
+    const __m128i m  = _mm_set1_epi8(0x0F);
+    const __m128i lo = _mm_and_si128(x, m);
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(x, 4), m);
+    const __m128i tb = _mm_loadu_si128((const __m128i *) kvalues_iq4nl);
+    const __m128i vl = _mm_shuffle_epi8(tb, lo);
+    const __m128i vh = _mm_shuffle_epi8(tb, hi);
+    return _mm256_xor_si256(_mm256_set_m128i(vh, vl), _mm256_set1_epi8((char) 0x80));
+}
+
+// VKQ += w * dequant(V row slice) directly into zmm accumulators
+static inline void ggml_fa_vaccum_quant_zmm(
+        __m512 * acc, int64_t dv16, const char * vrow, int64_t v_col, ggml_type type, float w) {
+    const int64_t bi0 = v_col / 32;
+    const int64_t nb  = dv16 / 2;
+
+    const __m512 fs = _mm512_set1_ps(w);
+
+    for (int64_t jb = 0; jb < nb; ++jb) {
+        __m256i v8;
+        float d;
+
+        if (type == GGML_TYPE_Q8_0) {
+            const block_q8_0 * b = (const block_q8_0 *) vrow + bi0 + jb;
+            v8 = _mm256_loadu_si256((const __m256i *) b->qs);
+            d  = GGML_CPU_FP16_TO_FP32(b->d);
+        } else if (type == GGML_TYPE_Q4_0) {
+            const block_q4_0 * b = (const block_q4_0 *) vrow + bi0 + jb;
+            v8 = _mm256_sub_epi8(ggml_fa_unpack_q4_0_u8(b->qs), _mm256_set1_epi8(8));
+            d  = GGML_CPU_FP16_TO_FP32(b->d);
+        } else {
+            const block_iq4_nl * b = (const block_iq4_nl *) vrow + bi0 + jb;
+            const __m128i x  = _mm_loadu_si128((const __m128i *) b->qs);
+            const __m128i m  = _mm_set1_epi8(0x0F);
+            const __m128i lo = _mm_and_si128(x, m);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(x, 4), m);
+            const __m128i tb = _mm_loadu_si128((const __m128i *) kvalues_iq4nl);
+            v8 = _mm256_set_m128i(_mm_shuffle_epi8(tb, hi), _mm_shuffle_epi8(tb, lo));
+            d  = GGML_CPU_FP16_TO_FP32(b->d);
+        }
+
+        const __m512 fsb = _mm512_mul_ps(fs, _mm512_set1_ps(d));
+        const __m512 a = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(v8)));
+        const __m512 b = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(v8, 1)));
+        acc[2*jb]     = _mm512_fmadd_ps(a, fsb, acc[2*jb]);
+        acc[2*jb + 1] = _mm512_fmadd_ps(b, fsb, acc[2*jb + 1]);
+    }
+}
+
+#else
+
+static inline void ggml_fa_vaccum_quant_zmm(__m512 *, int64_t, const char *, int64_t, ggml_type, float) {
+    GGML_ABORT("quantized V accumulation is not available");
+}
+
+#endif
+
 static inline void ggml_fa_decode_scores(
         const char * k_base, size_t nbk1, int64_t ic, int n, int64_t DK,
         const void * Q_q, const float * pq, bool k_f16, bool k_batched,
@@ -10197,7 +10267,15 @@ static inline void ggml_fa_decode_scores(
 static inline void ggml_fa_decode_vaccum(
         __m512 * acc, int64_t dv16, const char * v_base, size_t nbv1, int64_t ic, int n,
         bool v_f16, bool v_f32, ggml_to_float_t v_to_float, float * V32, const float * pw,
-        int64_t v_col, int64_t DV) {
+        int64_t v_col, int64_t DV, ggml_type v_type) {
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+    if ((v_type == GGML_TYPE_Q8_0 || v_type == GGML_TYPE_Q4_0 || v_type == GGML_TYPE_IQ4_NL) && (DV % 32 == 0)) {
+        for (int r = 0; r < n; ++r) {
+            ggml_fa_vaccum_quant_zmm(acc, dv16, v_base + (ic + r)*nbv1, v_col, v_type, pw[r]);
+        }
+        return;
+    }
+#endif
     if (v_f16) {
         for (int r = 0; r < n; ++r) {
             const __m512 w = _mm512_set1_ps(pw[r]);
@@ -10271,26 +10349,6 @@ static inline float ggml_fa_hsum_ps(__m256 v) {
     return _mm_cvtss_f32(lo);
 }
 
-// 16 bytes of q4_0 nibbles -> 32 unsigned bytes (value + 8), in element order
-static inline __m256i ggml_fa_unpack_q4_0_u8(const uint8_t * qs) {
-    const __m128i x  = _mm_loadu_si128((const __m128i *) qs);
-    const __m128i m  = _mm_set1_epi8(0x0F);
-    const __m128i lo = _mm_and_si128(x, m);
-    const __m128i hi = _mm_and_si128(_mm_srli_epi16(x, 4), m);
-    return _mm256_set_m128i(hi, lo);
-}
-
-// 16 bytes of iq4_nl nibbles -> 32 unsigned bytes (table value + 128), in element order
-static inline __m256i ggml_fa_unpack_iq4_nl_u8(const uint8_t * qs) {
-    const __m128i x  = _mm_loadu_si128((const __m128i *) qs);
-    const __m128i m  = _mm_set1_epi8(0x0F);
-    const __m128i lo = _mm_and_si128(x, m);
-    const __m128i hi = _mm_and_si128(_mm_srli_epi16(x, 4), m);
-    const __m128i tb = _mm_loadu_si128((const __m128i *) kvalues_iq4nl);
-    const __m128i vl = _mm_shuffle_epi8(tb, lo);
-    const __m128i vh = _mm_shuffle_epi8(tb, hi);
-    return _mm256_xor_si256(_mm256_set_m128i(vh, vl), _mm256_set1_epi8((char) 0x80));
-}
 
 // scores for n KV rows and the whole query-head group, straight from the packed
 // q8_0/q4_0/iq4_nl KV cache: integer dot products, no f32 K tile
@@ -10613,7 +10671,7 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_avx512(
                         if (use_vtile) {
                             ggml_fa_decode_vaccum_tile(acc, c16, Vtile + (ic - ic0)*DV, DV, n, pw, d0);
                         } else {
-                            ggml_fa_decode_vaccum(acc, c16, v_base, nbv1, ic, n, v_f16, v_f32, v_to_float, V32, pw, d0, DV);
+                            ggml_fa_decode_vaccum(acc, c16, v_base, nbv1, ic, n, v_f16, v_f32, v_to_float, V32, pw, d0, DV, v->type);
                         }
                         for (int64_t j = 0; j < c16; ++j) {
                             _mm512_storeu_ps(accp + d0 + j*16, acc[j]);
@@ -10667,6 +10725,56 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_avx512(
     ggml_flash_attn_ext_reduce_partials(params, dst, nth, chunk_size,
             wdata_per_thread, nth * wdata_per_thread);
 }
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+
+// dequantize 16 int8 lanes and fma them into y
+static inline void ggml_fa_vaccum_i8(float * y, __m256i v8, float scale) {
+    const __m512 fs = _mm512_set1_ps(scale);
+    const __m512 a = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(v8)));
+    const __m512 b = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(v8, 1)));
+    _mm512_storeu_ps(y,     _mm512_fmadd_ps(a, fs, _mm512_loadu_ps(y)));
+    _mm512_storeu_ps(y + 16, _mm512_fmadd_ps(b, fs, _mm512_loadu_ps(y + 16)));
+}
+
+// V += w * dequant(V row) for q8_0/q4_0/iq4_nl, straight from the packed row
+static inline void ggml_fa_vaccum_quant(float * y, const char * vrow, int64_t DV, ggml_type type, float w) {
+    const int64_t nb = DV / 32;
+
+    if (type == GGML_TYPE_Q8_0) {
+        for (int64_t ib = 0; ib < nb; ++ib) {
+            const block_q8_0 * b = (const block_q8_0 *) vrow + ib;
+            ggml_fa_vaccum_i8(y + ib*32, _mm256_loadu_si256((const __m256i *) b->qs),
+                    w * GGML_CPU_FP16_TO_FP32(b->d));
+        }
+    } else if (type == GGML_TYPE_Q4_0) {
+        const __m256i off = _mm256_set1_epi8(8);
+        for (int64_t ib = 0; ib < nb; ++ib) {
+            const block_q4_0 * b = (const block_q4_0 *) vrow + ib;
+            const __m256i v8 = _mm256_sub_epi8(ggml_fa_unpack_q4_0_u8(b->qs), off);
+            ggml_fa_vaccum_i8(y + ib*32, v8, w * GGML_CPU_FP16_TO_FP32(b->d));
+        }
+    } else {
+        for (int64_t ib = 0; ib < nb; ++ib) {
+            const block_iq4_nl * b = (const block_iq4_nl *) vrow + ib;
+            const __m128i x  = _mm_loadu_si128((const __m128i *) b->qs);
+            const __m128i m  = _mm_set1_epi8(0x0F);
+            const __m128i lo = _mm_and_si128(x, m);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(x, 4), m);
+            const __m128i tb = _mm_loadu_si128((const __m128i *) kvalues_iq4nl);
+            const __m256i v8 = _mm256_set_m128i(_mm_shuffle_epi8(tb, hi), _mm_shuffle_epi8(tb, lo));
+            ggml_fa_vaccum_i8(y + ib*32, v8, w * GGML_CPU_FP16_TO_FP32(b->d));
+        }
+    }
+}
+
+#else
+
+static inline void ggml_fa_vaccum_quant(float *, const char *, int64_t, ggml_type, float) {
+    GGML_ABORT("quantized V accumulation is not available");
+}
+
+#endif
 
 static void ggml_compute_forward_flash_attn_ext_decode_avx512(
         const ggml_compute_params * params,
@@ -10826,7 +10934,7 @@ static void ggml_compute_forward_flash_attn_ext_decode_avx512(
             _mm512_storeu_ps(pw, vp);
             S += _mm512_reduce_add_ps(vp);
 
-            ggml_fa_decode_vaccum(acc, dv16, v_base, nbv1, ic, n, v->type == GGML_TYPE_F16, v->type == GGML_TYPE_F32, v_to_float, V32, pw, 0, DV);
+            ggml_fa_decode_vaccum(acc, dv16, v_base, nbv1, ic, n, v->type == GGML_TYPE_F16, v->type == GGML_TYPE_F32, v_to_float, V32, pw, 0, DV, v->type);
         }
 
         // sinks are a global additive term, apply them on the first KV chunk only
