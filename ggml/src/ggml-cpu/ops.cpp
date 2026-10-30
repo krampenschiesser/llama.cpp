@@ -10110,6 +10110,9 @@ static inline int64_t ggml_fa_decode_avx512_wdata_floats(int64_t DK, int64_t DV)
     return DK + 2*DV + 160;
 }
 
+// grouped-query decode only pays off once attention is a large part of the token time
+static constexpr int64_t GGML_FA_DECODE_GQA_MIN_KV = 8192;
+
 static bool ggml_flash_attn_ext_can_decode_avx512(const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v,
         const int64_t max_dv) {
     const int64_t DK = k->ne[0];
@@ -10727,7 +10730,10 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
 #if defined(__AVX512F__) && defined(__AVX512DQ__) && defined(__F16C__)
-    const bool use_decode_gqa = !use_ref && neq1 == 1 && neq3 == 1 && nek1 >= 8192 &&
+    // the per-head AVX512 kernel only covers DV <= 128, so the grouped kernel also
+    // takes over wide heads at shorter contexts (the generic split path is slower)
+    const bool use_decode_gqa = !use_ref && neq1 == 1 && neq3 == 1 &&
+        (nek1 >= GGML_FA_DECODE_GQA_MIN_KV || (DV > 128 && nek1 >= 512)) &&
         ggml_flash_attn_ext_can_decode_gqa_avx512(q, k, v);
     if (use_decode_gqa) {
         ggml_compute_forward_flash_attn_ext_decode_gqa_avx512(params, dst);
