@@ -3193,7 +3193,7 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t rk2 = (n_kv_heads > 0 && neq2 % n_kv_heads == 0) ? neq2/n_kv_heads : 1;
                         size_t decode_gqa = 0;
                         if (rk2 > 1) {
-                            decode_gqa = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV + 160 + rk2*(DK + DV + 2)));
+                            decode_gqa = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV + 160 + rk2*(2*DK + DV + 2) + 32*(DK + DV)));
                         }
 
                         cur += MAX(MAX(prefill, decode), decode_gqa);
