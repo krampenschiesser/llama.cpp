@@ -10155,6 +10155,32 @@ static bool ggml_flash_attn_ext_can_decode_avx512(const ggml_tensor * q, const g
 // softmax step, and an f32 output accumulator in zmm registers.
 
 // compute the score of n (<= 16) KV rows against one query head
+static inline void ggml_fa_q8_0_to_f16_row(const char * src, ggml_fp16_t * dst, int64_t DV) {
+    const int64_t nb = DV / 32;
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const block_q8_0 * b = (const block_q8_0 *) src + ib;
+        const __m512 d = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(b->d));
+        const __m256i v = _mm256_loadu_si256((const __m256i *) b->qs);
+        const __m512 a = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(v))), d);
+        const __m512 c = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(v, 1))), d);
+        _mm256_storeu_si256((__m256i *)(dst + ib*32),      _mm512_cvtps_ph(a, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        _mm256_storeu_si256((__m256i *)(dst + ib*32 + 16), _mm512_cvtps_ph(c, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    }
+}
+
+static inline void ggml_fa_decode_vaccum_tile16(
+        __m512 * acc, int64_t dv16, const ggml_fp16_t * vtile, int64_t vtile_stride,
+        int n, const float * pw, int64_t v_col) {
+    for (int r = 0; r < n; ++r) {
+        const __m512 w = _mm512_set1_ps(pw[r]);
+        const ggml_fp16_t * vrow = vtile + r*vtile_stride + v_col;
+        for (int64_t j = 0; j < dv16; ++j) {
+            const __m512 vv = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vrow + j*16)));
+            acc[j] = _mm512_fmadd_ps(vv, w, acc[j]);
+        }
+    }
+}
+
 #if defined(__AVX512BW__) && defined(__AVX512VL__)
 
 // 16 bytes of q4_0 nibbles -> 32 unsigned bytes (value + 8), in element order
@@ -10525,6 +10551,9 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_avx512(
     // quantized K/V rows are dequantized once per 32-row pass and shared by the head group
     const bool use_ktile = !use_kq_int8 && k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_F32 && (DK % 16 == 0) && k_to_float != nullptr;
     const bool use_vtile = !v_f16 && !v_f32 && v_to_float != nullptr;
+    // q8_0 V tile is stored as f16: half the tile traffic for the head group
+    const bool use_vtile16 = use_vtile && v->type == GGML_TYPE_Q8_0;
+    ggml_fp16_t * Vtile16 = (ggml_fp16_t *) Vtile;
 
     // Qf32 doubles as qsum/qcorr/qscale storage for the integer KQ path
     const int64_t qblocks = use_kq_int8 ? DK/32 : 0;
@@ -10574,7 +10603,11 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_avx512(
                     k_to_float(k_base + (ic0 + r)*nbk1, Ktile + r*DK, DK);
                 }
             }
-            if (use_vtile) {
+            if (use_vtile16) {
+                for (int64_t r = 0; r < ic1 - ic0; ++r) {
+                    ggml_fa_q8_0_to_f16_row(v_base + (ic0 + r)*nbv1, Vtile16 + r*DV, DV);
+                }
+            } else if (use_vtile) {
                 for (int64_t r = 0; r < ic1 - ic0; ++r) {
                     v_to_float(v_base + (ic0 + r)*nbv1, Vtile + r*DV, DV);
                 }
@@ -10668,7 +10701,9 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_avx512(
                                 acc[j] = _mm512_mul_ps(acc[j], vms);
                             }
                         }
-                        if (use_vtile) {
+                        if (use_vtile16) {
+                            ggml_fa_decode_vaccum_tile16(acc, c16, Vtile16 + (ic - ic0)*DV, DV, n, pw, d0);
+                        } else if (use_vtile) {
                             ggml_fa_decode_vaccum_tile(acc, c16, Vtile + (ic - ic0)*DV, DV, n, pw, d0);
                         } else {
                             ggml_fa_decode_vaccum(acc, c16, v_base, nbv1, ic, n, v_f16, v_f32, v_to_float, V32, pw, d0, DV, v->type);
