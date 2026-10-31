@@ -114,12 +114,17 @@ static bool compute_mul_mat_id(ggml_backend_t backend, ggml_backend_buffer_type_
                                ggml_type type, int64_t k, int64_t n, int64_t n_experts,
                                int64_t n_ids, int64_t n_tokens,
                                const std::vector<uint8_t> & w_q, const std::vector<float> & act,
-                               const std::vector<int32_t> & ids_data, std::vector<float> & out) {
+                               const std::vector<int32_t> & ids_data, std::vector<float> & out,
+                               bool partial_write = false, int64_t n_slots = 0) {
     ggml_context * ctx_w = new_ctx();
     ggml_context * ctx   = new_ctx();
 
+    // llama.cpp passes a single broadcast src1 plane ([k, 1, n_tokens]); n_slots = 0 keeps the
+    // per-slot shape the other cases use
+    const int64_t n_b = n_slots > 0 ? n_slots : n_ids;
+
     ggml_tensor * w   = ggml_new_tensor_3d(ctx_w, type, k, n, n_experts);
-    ggml_tensor * a   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n_ids, n_tokens);
+    ggml_tensor * a   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n_b, n_tokens);
     ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids, n_tokens);
     ggml_tensor * dst = ggml_mul_mat_id(ctx, w, a, ids);
 
@@ -211,16 +216,17 @@ static void test_mul_mat(ggml_backend_t backend, ggml_backend_buffer_type_t buft
 static void test_mul_mat_id(ggml_backend_t backend, ggml_backend_buffer_type_t buft_repack,
                             ggml_type type, int64_t k, int64_t n, int64_t n_experts,
                             int64_t n_ids, int64_t n_tokens, const std::vector<uint8_t> & w_q,
-                            const std::vector<int32_t> & ids_data, const char * tag) {
-    std::vector<float> act((size_t) (k * n_ids * n_tokens));
+                            const std::vector<int32_t> & ids_data, const char * tag, int64_t n_slots = 0) {
+    const int64_t n_b = n_slots > 0 ? n_slots : n_ids;
+    std::vector<float> act((size_t) (k * n_b * n_tokens));
     fill_random(act);
 
     std::vector<float> ref;
     std::vector<float> out;
     const bool ok_ref = compute_mul_mat_id(backend, ggml_backend_cpu_buffer_type(), type, k, n, n_experts,
-                                           n_ids, n_tokens, w_q, act, ids_data, ref);
+                                           n_ids, n_tokens, w_q, act, ids_data, ref, false, n_slots);
     const bool ok_out = compute_mul_mat_id(backend, buft_repack,                    type, k, n, n_experts,
-                                           n_ids, n_tokens, w_q, act, ids_data, out);
+                                           n_ids, n_tokens, w_q, act, ids_data, out, false, n_slots);
 
     char desc[192];
     snprintf(desc, sizeof(desc), "MUL_MAT_ID  %-6s %s K = %4lld N = %4lld n_exp = %lld ids = %lld tok = %lld",
@@ -332,6 +338,19 @@ int main(void) {
 
             std::vector<int32_t> ids_none((size_t) (1 * 4), -1);
             test_mul_mat_id(backend, buft_repack, type, k, n, n_e, 1, 4, w_q, ids_none, "-1all");
+
+            // one broadcast src1 plane for all slots: the routed row count is n_ids*n_tokens, larger
+            // than the src1 plane count, so the row mapping and the group buffers must not use it
+            std::vector<int32_t> ids_bcast((size_t) (8 * 64));
+            for (size_t i = 0; i < ids_bcast.size(); ++i) {
+                ids_bcast[i] = (int32_t) (rng_state % (uint32_t) n_e);
+                rng_state = rng_state * 1664525u + 1013904223u;
+            }
+            test_mul_mat_id(backend, buft_repack, type, k, n, n_e, 8, 64, w_q, ids_bcast, "bcast", 1);
+
+            // same broadcast shape, all rows on one expert: 512 rows in one expert
+            std::vector<int32_t> ids_bcast_one((size_t) (8 * 64), (int32_t) (n_e - 1));
+            test_mul_mat_id(backend, buft_repack, type, k, n, n_e, 8, 64, w_q, ids_bcast_one, "bcast1", 1);
         }
     }
 

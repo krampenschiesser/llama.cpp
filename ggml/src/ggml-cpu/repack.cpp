@@ -4607,9 +4607,6 @@ class tensor_traits_base : public ggml::cpu::tensor_traits {
 
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
 
-    // routed rows are built into a shared activation slab, two buffers of this many rows
-    static constexpr int64_t MMID_SLAB_ROWS = 128;
-
     // the x86 512-bit gemm kernels take any nr and guard the stores of the padded rows
     static bool partial_gemm() {
 #if GGML_REPACK_PARTIAL_GEMM
@@ -4624,6 +4621,11 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
     static int64_t packed_rows(int64_t nrows) {
         return (partial_gemm() && nrows > 1) ? (nrows + 3) / 4 * 4 : nrows;
     }
+
+    // MUL_MAT_ID builds the four-row interleaved activation groups once per op when the routed
+    // rows are spread over the experts: below this many rows per expert on average the per-thread
+    // copies stay, and an expert below it keeps its own path
+    static constexpr int64_t MMID_GROUPS_MIN_ROWS = 8;
 
     bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
         // not realy a GGML_TYPE_Q8_0 but same size.
@@ -4643,18 +4645,20 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                     size = GGML_PAD(size, sizeof(int64_t)); // + padding for next block.
 
                     const int64_t ne02 = op->src[0]->ne[2]; // n_as, n_expert
-                    const int64_t ne11 = op->src[1]->ne[1]; // rows per token plane
-                    const int64_t ne12 = op->src[1]->ne[2]; // n_tokens
-                    const int64_t mmid_stride = ne11*ne12; // routed rows per expert can reach this
+                    // routed rows over all experts, at most n_expert_used per token
+                    const int64_t n_routed = op->src[2]->ne[0]*op->src[2]->ne[1];
 
                     const size_t sizeof_mmid_row_mapping = sizeof(int64_t);
 
-                    size += sizeof_mmid_row_mapping*ne02*(mmid_stride + 1);
+                    size += sizeof_mmid_row_mapping*ne02*(n_routed + 1);
 
-                    if (partial_gemm()) {
-                        // two shared activation slab buffers, plus alignment slack
+                    if (partial_gemm() && n_routed >= MMID_GROUPS_MIN_ROWS*ne02) {
+                        // one four-row interleaved activation group per four routed rows, plus the
+                        // per expert group offsets and alignment slack
                         const int64_t ne10 = op->src[1]->ne[0];
-                        size += 64 + GGML_PAD(2 * MMID_SLAB_ROWS * ggml_row_size(PARAM_TYPE, ne10), 64);
+                        const int64_t groups_max = (n_routed + 3) / 4 + ne02;
+                        size += 128 + GGML_PAD((ne02 + 1) * sizeof(int64_t), 64) +
+                                GGML_PAD((size_t) groups_max * 4 * ggml_row_size(PARAM_TYPE, ne10), 64);
                     }
 
                     return true;
@@ -4945,41 +4949,62 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             int32_t i2;
         };
 
-        const int64_t mmid_stride = ne11*ne12; // routed rows per expert can reach this
+        // routed rows over all experts: at most n_expert_used per token, so the row mapping is
+        // sized by ids, not by the src1 plane (build_moe_ffn passes src1 as [n_embd, 1, n_tokens])
+        const int64_t n_routed = (int64_t) n_ids * ids->ne[1];
 
         GGML_ASSERT(params->wsize >=
                 (GGML_PAD(nbw3, sizeof(int64_t)) +
-                 n_as*(mmid_stride + 1)*sizeof(mmid_row_mapping))
+                 n_as*(n_routed + 1)*sizeof(mmid_row_mapping))
                 );
 
         auto * wdata          = (char *)params->wdata;
         auto * wdata_src1_end = (char *)wdata + GGML_PAD(nbw3, sizeof(int64_t));
 
-        // total of [n_as][ne12 + 1] elements of type mmid_row_mapping (2*int32_t = int64_t)
+        // total of [n_as][n_routed + 1] elements of type mmid_row_mapping (2*int32_t = int64_t)
         auto * matrix_row_counts = (int64_t *) (wdata_src1_end);                                        // [n_as]
-        struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *) (matrix_row_counts + n_as); // [n_as][mmid_stride]
+        struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *) (matrix_row_counts + n_as); // [n_as][n_routed]
 
-        // shared slab for the interleaved activation blocks: all threads fill it once per slice and
-        // all threads read it back instead of each thread building its own copy
-        char * mmid_slab = nullptr;
-        if (partial_gemm()) {
-            const size_t mmid_rows_bytes = (size_t) n_as * mmid_stride * sizeof(mmid_row_mapping);
+        // shared four-row activation groups: all threads build them once per op and read them back,
+        // instead of every thread rebuilding the routed rows for every expert
+        int64_t * mmid_group_off = nullptr; // [n_as + 1] first group of each expert
+        char *    mmid_act_groups = nullptr; // [n_groups][4 rows] interleaved activation rows
+        // the same deterministic condition as work_size(): the routed rows are known here
+        const bool mmid_use_groups = partial_gemm() && n_routed >= MMID_GROUPS_MIN_ROWS*n_as;
+        if (mmid_use_groups) {
+            const size_t mmid_rows_bytes = (size_t) n_as * n_routed * sizeof(mmid_row_mapping);
             uintptr_t p = (uintptr_t) ((char *) matrix_rows + mmid_rows_bytes);
             p = (p + 63u) & ~(uintptr_t) 63u;
-            mmid_slab = (char *) p;
-            GGML_ASSERT((size_t) (mmid_slab - wdata) + 2 * MMID_SLAB_ROWS * nbw1 <= params->wsize);
+            mmid_group_off = (int64_t *) p;
+            p = (uintptr_t) (mmid_group_off + n_as + 1);
+            p = (p + 63u) & ~(uintptr_t) 63u;
+            mmid_act_groups = (char *) p;
+            const int64_t groups_max = (n_routed + 3) / 4 + n_as;
+            GGML_ASSERT((size_t) (mmid_act_groups - wdata) + (size_t) groups_max * 4 * nbw1 <= params->wsize);
         }
 
         // src1: float32 => param type, once per row and shared by all threads and experts
-        for (int64_t i12 = 0; i12 < ne12; ++i12) {
-            for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
+        // the rows are spread over the threads: the MoE graph has one row per token, so a per-token
+        // loop keeps every thread busy, and a token whose experts are all cached is not converted
+        // at all (the MoE cache sends those rows to the device)
+        const int32_t * ids_data = (const int32_t *) ids->data;
+        for (int64_t i12 = ith; i12 < ne12; i12 += nth) {
+            const char * ids_row = (const char *) ids_data + i12*ids->nb[1];
+            bool any_miss = false;
+            for (int32_t id = 0; id < n_ids && !any_miss; ++id) {
+                any_miss = *(const int32_t *)(ids_row + id*ids->nb[0]) >= 0;
+            }
+            if (!any_miss) {
+                continue;
+            }
+            for (int64_t i11 = 0; i11 < ne11; ++i11) {
                 from_float((float*)((char*) src1->data + i12*nb12 + i11*nb11),
                            (void*)               (wdata + i12*nbw2 + i11*nbw1),
                            ne10);
             }
         }
 
-#define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) * mmid_stride + (i1)]
+#define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) * n_routed + (i1)]
 
         if (ith == 0) {
             // initialize matrix_row_counts
@@ -5002,16 +5027,46 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                     matrix_row_counts[i02] += 1;
                 }
             }
+
+            if (mmid_use_groups) {
+                int64_t off = 0;
+                for (int a = 0; a < n_as; ++a) {
+                    mmid_group_off[a] = off;
+                    off += matrix_row_counts[a] >= MMID_GROUPS_MIN_ROWS ? (matrix_row_counts[a] + 3) / 4 : 0;
+                }
+                mmid_group_off[n_as] = off;
+                GGML_ASSERT(off <= (n_routed + 3)/4 + n_as);
+            }
         }
 
         ggml_barrier(params->threadpool);
 
-        // the shared slab needs every thread to own a column chunk, otherwise the per-thread path
-        // is used (the same condition is visible to all threads, so the barriers stay balanced)
-        // the shared slab pays off once an expert has enough rows to amortize the two barriers;
-        // below that the per-thread copy is cheaper
-        constexpr int64_t MMID_SLAB_MIN_ROWS = 64;
-        const bool mmid_shared = mmid_slab != nullptr && ne01 >= (int64_t) nth * chunk_align();
+        // build the four-row interleaved groups once, split over the threads by group
+        if (mmid_use_groups) {
+            const int64_t nb_blocks = nbw1 / (PARAM_TYPE == GGML_TYPE_Q8_K ? sizeof(block_q8_K) : sizeof(block_q8_0));
+            for (int a = 0; a < n_as; ++a) {
+                const int64_t count = matrix_row_counts[a];
+                for (int64_t g = mmid_group_off[a] + ith; g < mmid_group_off[a + 1]; g += nth) {
+                    const int64_t row0 = 4 * (g - mmid_group_off[a]);
+                    const int64_t nrows_g = MIN(4, count - row0);
+                    uint8_t * group = (uint8_t *) mmid_act_groups + (size_t) g * 4 * nbw1;
+                    if (nrows_g < 4) {
+                        // the gemm reads the padding lanes, keep their scales and quants finite
+                        memset(group, 0, 4 * nbw1);
+                    }
+                    for (int64_t r = 0; r < nrows_g; ++r) {
+                        const struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(a, row0 + r);
+                        const uint8_t * src_row = (const uint8_t *) wdata + row_mapping.i2 * nbw2 +
+                                                  (row_mapping.i1 % ne11) * nbw1;
+                        repack_act_row_to_x4<PARAM_TYPE, INTER_SIZE>(group, src_row, nb_blocks, (int) r);
+                    }
+                }
+            }
+            ggml_barrier(params->threadpool);
+        }
+
+        // below MMID_GEMV_MAX_ROWS the per-row gemv loop is cheaper than a padded four-row gemm
+        constexpr int64_t MMID_GEMV_MAX_ROWS = 3;
 
         // compute each matrix multiplication in sequence
         for (int cur_a = 0; cur_a < n_as; ++cur_a) {
@@ -5037,20 +5092,19 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             }
 
             if (src0_cur_start >= src0_cur_end) {
+                // no columns for this thread, the barriers are all before this loop
                 return;
             }
 
             const int64_t ncols = src0_cur_end - src0_cur_start;
 
             const bool partial = partial_gemm();
+            // an expert with enough rows uses its group, the others keep their old path
+            const bool expert_grouped = mmid_use_groups && nr1 >= MMID_GROUPS_MIN_ROWS;
 
-            if (partial && nr1 == 1) {
-                // a single routed row: one gemv per column chunk beats a padded four-row gemm;
-                // prefetch the next non-empty expert while this one is streamed
-                const struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, 0);
-                const int64_t i11 = row_mapping.i1 % ne11;
-                const int64_t i12 = row_mapping.i2;
-
+            if (partial && nr1 <= MMID_GEMV_MAX_ROWS) {
+                // a few routed rows: one gemv per row beats a padded four-row gemm, which would
+                // compute the padding rows too; prefetch the next non-empty expert while this streams
                 int next_a = -1;
                 for (int a = cur_a + 1; a < n_as; a++) {
                     if (matrix_row_counts[a] > 0) {
@@ -5065,57 +5119,30 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                     }
                 }
 
-                const char * src1_col = wdata + i12 * nbw2 + i11 * nbw1;
-                gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
-                    ne00, (float *) ((char *) dst->data + row_mapping.i1 * nb1 + row_mapping.i2 * nb2) + src0_cur_start,
-                    ne01, src0_cur + src0_cur_start * nb01, src1_col, 1, ncols);
-            } else if (partial && mmid_shared && nr1 >= MMID_SLAB_MIN_ROWS) {
+                for (int64_t ir1 = 0; ir1 < nr1; ir1++) {
+                    const struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
+                    const int64_t i11 = row_mapping.i1 % ne11;
+                    const int64_t i12 = row_mapping.i2;
+                    const char * src1_col = wdata + i12 * nbw2 + i11 * nbw1;
+                    gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                        ne00, (float *) ((char *) dst->data + row_mapping.i1 * nb1 + row_mapping.i2 * nb2) + src0_cur_start,
+                        ne01, src0_cur + src0_cur_start * nb01, src1_col, 1, ncols);
+                }
+            } else if (partial && expert_grouped) {
                 static thread_local std::vector<float> tmp_out;
-
-                // rows per weight pass: a bigger slice reads each expert chunk fewer times
-                const int64_t rows_slice = MIN(nr1, MMID_SLAB_ROWS);
-                constexpr size_t act_blk_size = PARAM_TYPE == GGML_TYPE_Q8_K ? sizeof(block_q8_K) : sizeof(block_q8_0);
-                const int64_t nb_act = nbw1 / act_blk_size;
-
-                char * slab[2] = { mmid_slab, mmid_slab + MMID_SLAB_ROWS * nbw1 };
-                tmp_out.resize(rows_slice * ncols);
-
-                auto fill_slab = [&](int buf, int64_t ir1, int64_t nrows) {
-                    const int64_t ngroups = (nrows + 3) / 4;
-                    for (int64_t g = ith; g < ngroups; g += nth) {
-                        uint8_t *     grp     = (uint8_t *) slab[buf] + g * 4 * nbw1;
-                        const int64_t i11     = ir1 + g * 4;
-                        const int64_t nrows_g = MIN(4, nrows - g * 4);
-                        for (int64_t i = 0; i < nrows_g; i++) {
-                            const struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, i11 + i);
-                            const uint8_t * src_row = (const uint8_t *) wdata + row_mapping.i2 * nbw2 +
-                                                      (row_mapping.i1 % ne11) * nbw1;
-                                                        repack_act_row_to_x4<PARAM_TYPE, INTER_SIZE>(grp, src_row, nb_act, (int) i);
-                        }
-                    }
-                };
-
-                int buf = 0;
-                fill_slab(buf, 0, MIN(rows_slice, nr1));
-                ggml_barrier(params->threadpool);
-
-                for (int64_t ir1 = 0; ir1 < nr1; ir1 += rows_slice) {
-                    const int64_t nrows_cur = MIN(rows_slice, nr1 - ir1);
-
+                constexpr int64_t MMID_GROUP_SLICE = 64;
+                tmp_out.resize(MMID_GROUP_SLICE * ncols);
+                for (int64_t ir1 = 0; ir1 < nr1; ir1 += MMID_GROUP_SLICE) {
+                    const int64_t nrows_cur = MIN(MMID_GROUP_SLICE, nr1 - ir1);
+                    const char * a_ptr = mmid_act_groups + (size_t) (mmid_group_off[cur_a] + ir1 / 4) * 4 * nbw1;
                     gemm<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
-                        ne00, tmp_out.data(), ncols, src0_cur + src0_cur_start * nb01, slab[buf], nrows_cur, ncols);
+                        ne00, tmp_out.data(), ncols, src0_cur + src0_cur_start * nb01, a_ptr, (int) nrows_cur, ncols);
 
                     for (int64_t i = 0; i < nrows_cur; i++) {
                         const struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1 + i);
                         float * dst_row = (float *) ((char *) dst->data + row_mapping.i1 * nb1 + row_mapping.i2 * nb2);
                         memcpy(dst_row + src0_cur_start, tmp_out.data() + i * ncols, ncols * sizeof(float));
                     }
-
-                    if (ir1 + rows_slice < nr1) {
-                        fill_slab(buf ^ 1, ir1 + rows_slice, MIN(rows_slice, nr1 - ir1 - rows_slice));
-                    }
-                    ggml_barrier(params->threadpool);
-                    buf ^= 1;
                 }
             } else if (partial) {
                 static thread_local std::vector<uint8_t> act_x4;
