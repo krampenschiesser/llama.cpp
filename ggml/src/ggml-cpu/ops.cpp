@@ -10154,6 +10154,11 @@ static bool ggml_flash_attn_ext_can_decode_avx512(const ggml_tensor * q, const g
 // processes its KV chunk in groups of 16 rows: 16 scores at once, one vector
 // softmax step, and an f32 output accumulator in zmm registers.
 
+// KV cache row of mask column i; a padding column maps to row 0 and is masked
+static inline int64_t ggml_fa_kv_row(const int32_t * rows, int64_t i) {
+    return rows ? std::max<int32_t>(rows[i], 0) : i;
+}
+
 // compute the score of n (<= 16) KV rows against one query head
 static inline void ggml_fa_q8_0_to_f16_row(const char * src, ggml_fp16_t * dst, int64_t DV) {
     const int64_t nb = DV / 32;
@@ -10254,7 +10259,11 @@ static inline void ggml_fa_vaccum_quant_zmm(__m512 *, int64_t, const char *, int
 static inline void ggml_fa_decode_scores(
         const char * k_base, size_t nbk1, int64_t ic, int n, int64_t DK,
         const void * Q_q, const float * pq, bool k_f16, bool k_batched,
-        ggml_vec_dot_t kq_vec_dot, float * scores) {
+        ggml_vec_dot_t kq_vec_dot, const int32_t * rows, float * scores) {
+    const char * krow[16];
+    for (int r = 0; r < n; ++r) {
+        krow[r] = k_base + ggml_fa_kv_row(rows, ic + r)*nbk1;
+    }
     if (k_batched) {
         __m512 kacc[16];
         for (int r = 0; r < n; ++r) {
@@ -10264,7 +10273,7 @@ static inline void ggml_fa_decode_scores(
             for (int64_t d = 0; d < DK; d += 16) {
                 const __m512 qv = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)((const ggml_fp16_t *) Q_q + d)));
                 for (int r = 0; r < n; ++r) {
-                    const __m512 kv = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)((const ggml_fp16_t *)(k_base + (ic + r)*nbk1) + d)));
+                    const __m512 kv = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)((const ggml_fp16_t *) krow[r] + d)));
                     kacc[r] = _mm512_fmadd_ps(kv, qv, kacc[r]);
                 }
             }
@@ -10272,7 +10281,7 @@ static inline void ggml_fa_decode_scores(
             for (int64_t d = 0; d < DK; d += 16) {
                 const __m512 qv = _mm512_loadu_ps(pq + d);
                 for (int r = 0; r < n; ++r) {
-                    const __m512 kv = _mm512_loadu_ps((const float *)(k_base + (ic + r)*nbk1) + d);
+                    const __m512 kv = _mm512_loadu_ps((const float *) krow[r] + d);
                     kacc[r] = _mm512_fmadd_ps(kv, qv, kacc[r]);
                 }
             }
@@ -10283,7 +10292,7 @@ static inline void ggml_fa_decode_scores(
     } else {
         for (int r = 0; r < n; ++r) {
             float s;
-            kq_vec_dot(DK, &s, 0, k_base + (ic + r)*nbk1, 0, Q_q, 0, 1);
+            kq_vec_dot(DK, &s, 0, krow[r], 0, Q_q, 0, 1);
             scores[r] = s;
         }
     }
@@ -10293,11 +10302,15 @@ static inline void ggml_fa_decode_scores(
 static inline void ggml_fa_decode_vaccum(
         __m512 * acc, int64_t dv16, const char * v_base, size_t nbv1, int64_t ic, int n,
         bool v_f16, bool v_f32, ggml_to_float_t v_to_float, float * V32, const float * pw,
-        int64_t v_col, int64_t DV, ggml_type v_type) {
+        int64_t v_col, int64_t DV, ggml_type v_type, const int32_t * rows) {
+    const char * vrow[16];
+    for (int r = 0; r < n; ++r) {
+        vrow[r] = v_base + ggml_fa_kv_row(rows, ic + r)*nbv1;
+    }
 #if defined(__AVX512BW__) && defined(__AVX512VL__)
     if ((v_type == GGML_TYPE_Q8_0 || v_type == GGML_TYPE_Q4_0 || v_type == GGML_TYPE_IQ4_NL) && (DV % 32 == 0)) {
         for (int r = 0; r < n; ++r) {
-            ggml_fa_vaccum_quant_zmm(acc, dv16, v_base + (ic + r)*nbv1, v_col, v_type, pw[r]);
+            ggml_fa_vaccum_quant_zmm(acc, dv16, vrow[r], v_col, v_type, pw[r]);
         }
         return;
     }
@@ -10305,25 +10318,25 @@ static inline void ggml_fa_decode_vaccum(
     if (v_f16) {
         for (int r = 0; r < n; ++r) {
             const __m512 w = _mm512_set1_ps(pw[r]);
-            const ggml_fp16_t * vrow = (const ggml_fp16_t *)(v_base + (ic + r)*nbv1) + v_col;
+            const ggml_fp16_t * vr = (const ggml_fp16_t *) vrow[r] + v_col;
             for (int64_t j = 0; j < dv16; ++j) {
-                const __m512 vv = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vrow + j*16)));
+                const __m512 vv = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vr + j*16)));
                 acc[j] = _mm512_fmadd_ps(vv, w, acc[j]);
             }
         }
     } else if (v_f32) {
         for (int r = 0; r < n; ++r) {
             const __m512 w = _mm512_set1_ps(pw[r]);
-            const float * vrow = (const float *)(v_base + (ic + r)*nbv1) + v_col;
+            const float * vr = (const float *) vrow[r] + v_col;
             for (int64_t j = 0; j < dv16; ++j) {
-                const __m512 vv = _mm512_loadu_ps(vrow + j*16);
+                const __m512 vv = _mm512_loadu_ps(vr + j*16);
                 acc[j] = _mm512_fmadd_ps(vv, w, acc[j]);
             }
         }
     } else {
         for (int r = 0; r < n; ++r) {
             const __m512 w = _mm512_set1_ps(pw[r]);
-            v_to_float(v_base + (ic + r)*nbv1, V32, DV);
+            v_to_float(vrow[r], V32, DV);
             for (int64_t j = 0; j < dv16; ++j) {
                 acc[j] = _mm512_fmadd_ps(_mm512_loadu_ps(V32 + v_col + j*16), w, acc[j]);
             }
@@ -10381,11 +10394,11 @@ static inline float ggml_fa_hsum_ps(__m256 v) {
 static inline void ggml_fa_decode_scores_q8(
         const char * k_base, size_t nbk1, int64_t ic, int n, int64_t DK,
         const void * Qbase, const int32_t * qsum, const int32_t * qcorr, const float * qscale,
-        int64_t rk2, ggml_type k_type, float * scores_all) {
+        int64_t rk2, ggml_type k_type, const int32_t * rows, float * scores_all) {
     const int64_t qblocks = DK / 32;
 
     for (int r = 0; r < n; ++r) {
-        const char * krow = k_base + (ic + r)*nbk1;
+        const char * krow = k_base + ggml_fa_kv_row(rows, ic + r)*nbk1;
 
         __m256 facc[16];
         for (int64_t g = 0; g < rk2; ++g) {
@@ -10434,7 +10447,7 @@ static inline void ggml_fa_decode_scores_q8(
 static inline void ggml_fa_decode_scores_q8(
         const char *, size_t, int64_t, int, int64_t,
         const void *, const int32_t *, const int32_t *, const float *,
-        int64_t, ggml_type, float *) {
+        int64_t, ggml_type, const int32_t *, float *) {
     GGML_ABORT("int8 KQ is not available");
 }
 
@@ -10467,6 +10480,7 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_avx512(
     const ggml_tensor * v     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * kv_rows = dst->src[5];
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
@@ -10477,13 +10491,15 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_avx512(
 
     const int64_t DK     = nek0;
     const int64_t DV     = nev0;
-    const int64_t n_kv   = nek1;
+    const int64_t n_kv   = kv_rows ? kv_rows->ne[0] : nek1;
     const int64_t n_head = neq2;
+
+    const int32_t * rows = kv_rows ? (const int32_t *) kv_rows->data : nullptr;
 
     GGML_ASSERT(neq1 == 1 && neq3 == 1);
     GGML_ASSERT(neq0 == DK);
     GGML_ASSERT(nev0 == DV);
-    GGML_ASSERT(nev1 == n_kv);
+    GGML_ASSERT(nev1 == nek1);
     GGML_ASSERT(DV <= 512 && DV % 16 == 0);
 
     const int64_t rk2 = n_head / k->ne[2];
@@ -10597,19 +10613,19 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_avx512(
 
             if (use_kq_int8) {
                 ggml_fa_decode_scores_q8(k_base, nbk1, ic0, (int) (ic1 - ic0), DK,
-                        Qbuf, qsum, qcorr, qscale, rk2, k->type, Ktile);
+                        Qbuf, qsum, qcorr, qscale, rk2, k->type, rows, Ktile);
             } else if (use_ktile) {
                 for (int64_t r = 0; r < ic1 - ic0; ++r) {
-                    k_to_float(k_base + (ic0 + r)*nbk1, Ktile + r*DK, DK);
+                    k_to_float(k_base + ggml_fa_kv_row(rows, ic0 + r)*nbk1, Ktile + r*DK, DK);
                 }
             }
             if (use_vtile16) {
                 for (int64_t r = 0; r < ic1 - ic0; ++r) {
-                    ggml_fa_q8_0_to_f16_row(v_base + (ic0 + r)*nbv1, Vtile16 + r*DV, DV);
+                    ggml_fa_q8_0_to_f16_row(v_base + ggml_fa_kv_row(rows, ic0 + r)*nbv1, Vtile16 + r*DV, DV);
                 }
             } else if (use_vtile) {
                 for (int64_t r = 0; r < ic1 - ic0; ++r) {
-                    v_to_float(v_base + (ic0 + r)*nbv1, Vtile + r*DV, DV);
+                    v_to_float(v_base + ggml_fa_kv_row(rows, ic0 + r)*nbv1, Vtile + r*DV, DV);
                 }
             }
 
@@ -10647,6 +10663,16 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_avx512(
                         }
                         all_masked = false;
                     }
+                    if (rows) {
+                        // a padding column addresses no cell, mask it out
+                        all_masked = true;
+                        for (int r = 0; r < n; ++r) {
+                            if (rows[ic + r] < 0) {
+                                mask_g[r] = -INFINITY;
+                            }
+                            all_masked = all_masked && mask_g[r] == -INFINITY;
+                        }
+                    }
                     if (all_masked) {
                         continue;
                     }
@@ -10657,7 +10683,7 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_avx512(
                     } else if (use_ktile) {
                         ggml_fa_decode_scores_tile(Ktile + (ic - ic0)*DK, DK, n, DK, Qf32 + g*DK, scores);
                     } else {
-                        ggml_fa_decode_scores(k_base, nbk1, ic, n, DK, Qg, pq, k_f16, k_batched, kq_vec_dot, scores);
+                        ggml_fa_decode_scores(k_base, nbk1, ic, n, DK, Qg, pq, k_f16, k_batched, kq_vec_dot, rows, scores);
                     }
 
                     for (int r = 0; r < n; ++r) {
@@ -10706,7 +10732,7 @@ static void ggml_compute_forward_flash_attn_ext_decode_gqa_avx512(
                         } else if (use_vtile) {
                             ggml_fa_decode_vaccum_tile(acc, c16, Vtile + (ic - ic0)*DV, DV, n, pw, d0);
                         } else {
-                            ggml_fa_decode_vaccum(acc, c16, v_base, nbv1, ic, n, v_f16, v_f32, v_to_float, V32, pw, d0, DV, v->type);
+                            ggml_fa_decode_vaccum(acc, c16, v_base, nbv1, ic, n, v_f16, v_f32, v_to_float, V32, pw, d0, DV, v->type, rows);
                         }
                         for (int64_t j = 0; j < c16; ++j) {
                             _mm512_storeu_ps(accp + d0 + j*16, acc[j]);
@@ -10819,6 +10845,7 @@ static void ggml_compute_forward_flash_attn_ext_decode_avx512(
     const ggml_tensor * v     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * kv_rows = dst->src[5];
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
@@ -10829,13 +10856,15 @@ static void ggml_compute_forward_flash_attn_ext_decode_avx512(
 
     const int64_t DK     = nek0;
     const int64_t DV     = nev0;
-    const int64_t n_kv   = nek1;
+    const int64_t n_kv   = kv_rows ? kv_rows->ne[0] : nek1;
     const int64_t n_head = neq2;
+
+    const int32_t * rows = kv_rows ? (const int32_t *) kv_rows->data : nullptr;
 
     GGML_ASSERT(neq1 == 1 && neq3 == 1);
     GGML_ASSERT(neq0 == DK);
     GGML_ASSERT(nev0 == DV);
-    GGML_ASSERT(nev1 == n_kv);
+    GGML_ASSERT(nev1 == nek1);
     GGML_ASSERT(DV <= 128 && DV % 16 == 0);
 
     const int64_t rk2 = n_head / k->ne[2];
@@ -10928,13 +10957,23 @@ static void ggml_compute_forward_flash_attn_ext_decode_avx512(
                 }
                 all_masked = false;
             }
+            if (rows) {
+                // a padding column addresses no cell, mask it out
+                all_masked = true;
+                for (int r = 0; r < n; ++r) {
+                    if (rows[ic + r] < 0) {
+                        mask_g[r] = -INFINITY;
+                    }
+                    all_masked = all_masked && mask_g[r] == -INFINITY;
+                }
+            }
             if (all_masked) {
                 continue;
             }
 
             alignas(64) float scores[16];
 
-            ggml_fa_decode_scores(k_base, nbk1, ic, n, DK, Q_q, pq, k->type == GGML_TYPE_F16, k_batched, kq_vec_dot, scores);
+            ggml_fa_decode_scores(k_base, nbk1, ic, n, DK, Q_q, pq, k->type == GGML_TYPE_F16, k_batched, kq_vec_dot, rows, scores);
 
             for (int r = 0; r < n; ++r) {
                 float s = scores[r]*scale;
@@ -10969,7 +11008,7 @@ static void ggml_compute_forward_flash_attn_ext_decode_avx512(
             _mm512_storeu_ps(pw, vp);
             S += _mm512_reduce_add_ps(vp);
 
-            ggml_fa_decode_vaccum(acc, dv16, v_base, nbv1, ic, n, v->type == GGML_TYPE_F16, v->type == GGML_TYPE_F32, v_to_float, V32, pw, 0, DV, v->type);
+            ggml_fa_decode_vaccum(acc, dv16, v_base, nbv1, ic, n, v->type == GGML_TYPE_F16, v->type == GGML_TYPE_F32, v_to_float, V32, pw, 0, DV, v->type, rows);
         }
 
         // sinks are a global additive term, apply them on the first KV chunk only
@@ -11060,20 +11099,24 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const ggml_tensor * kv_rows = dst->src[5];
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
 
+    // the AVX512 decode kernels assume a plain mask, an indexed bias falls back to the tiled path
+    const bool has_bias = dst->src[6] != nullptr;
+
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
     const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
 #if defined(__AVX512F__) && defined(__AVX512DQ__) && defined(__F16C__)
     // the per-head AVX512 kernel only covers DV <= 128, so the grouped kernel also
     // takes over wide heads at shorter contexts (the generic split path is slower)
-    const bool use_decode_gqa = !use_ref && neq1 == 1 && neq3 == 1 &&
-        (nek1 >= GGML_FA_DECODE_GQA_MIN_KV || (DV > 128 && nek1 >= 512)) &&
+    // with kv_rows the attention work is the number of mask columns, not n_kv
+    const bool use_decode_gqa = !use_ref && neq1 == 1 && neq3 == 1 && !has_bias &&
+        (n_kv_cols >= GGML_FA_DECODE_GQA_MIN_KV || (DV > 128 && n_kv_cols >= 512)) &&
         ggml_flash_attn_ext_can_decode_gqa_avx512(q, k, v);
     if (use_decode_gqa) {
         ggml_compute_forward_flash_attn_ext_decode_gqa_avx512(params, dst);
         return;
     }
-    const bool use_decode_avx512 = !use_ref && neq1 == 1 && neq3 == 1 && nek1 >= 512 &&
+    const bool use_decode_avx512 = !use_ref && neq1 == 1 && neq3 == 1 && !has_bias && n_kv_cols >= 512 &&
         ggml_flash_attn_ext_can_decode_avx512(q, k, v, 128);
     if (use_decode_avx512) {
         ggml_compute_forward_flash_attn_ext_decode_avx512(params, dst);
