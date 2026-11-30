@@ -76,6 +76,13 @@ struct block_iq4_xsx8 {
     uint8_t     qs[QK_K * 4];
 };
 
+// block_iq3_sx8 from ggml/src/ggml-cpu/repack.h, 8 x 256 IQ3_S quants, 4 bit scales
+struct block_iq3_sx8 {
+    ggml_fp16_t d[8];
+    uint8_t     scales[32];
+    uint8_t     qs[QK_K * 4];
+};
+
 struct block_q8_0 {
     ggml_fp16_t d;
     int8_t      qs[QK8_0];
@@ -96,6 +103,7 @@ static_assert(sizeof(block_q4_0x8) == 8 * sizeof(ggml_fp16_t) + QK8_0 * 4, "wron
 static_assert(sizeof(block_iq4_nlx8) == 8 * sizeof(ggml_fp16_t) + QK8_0 * 4, "wrong block_iq4_nlx8 size");
 static_assert(sizeof(block_mxfp4x8) == 8 + QK8_0 * 4, "wrong block_mxfp4x8 size");
 static_assert(sizeof(block_iq4_xsx8) == 8 * sizeof(ggml_fp16_t) + 48 + QK_K * 4, "wrong block_iq4_xsx8 size");
+static_assert(sizeof(block_iq3_sx8) == 8 * sizeof(ggml_fp16_t) + 32 + QK_K * 4, "wrong block_iq3_sx8 size");
 static_assert(sizeof(block_q8_0) == sizeof(ggml_fp16_t) + QK8_0, "wrong block_q8_0 size");
 static_assert(sizeof(block_q8_0x4) == 4 * sizeof(ggml_fp16_t) + QK8_0 * 4, "wrong block_q8_0x4 size");
 
@@ -123,6 +131,10 @@ void ggml_gemv_iq4_nl_8x8_q8_0(int n, float * s, size_t bs, const void * vx, con
 void ggml_gemv_iq4_nl_8x8_q8_0_generic(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
 void ggml_gemv_iq4_xs_8x8_q8_K(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
 void ggml_gemv_iq4_xs_8x8_q8_K_generic(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
+void ggml_gemv_iq3_s_8x8_q8_K(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
+void ggml_gemv_iq3_s_8x8_q8_K_generic(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
+void ggml_gemv_q8_0_4x8_q8_0(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
+void ggml_gemv_q8_0_4x8_q8_0_generic(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
 void ggml_gemv_mxfp4_8x8_q8_0(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
 void ggml_gemv_mxfp4_8x8_q8_0_generic(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
 void ggml_gemm_q4_0_8x8_q8_0(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
@@ -131,6 +143,10 @@ void ggml_gemm_iq4_nl_8x8_q8_0(int n, float * s, size_t bs, const void * vx, con
 void ggml_gemm_iq4_nl_8x8_q8_0_generic(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
 void ggml_gemm_iq4_xs_8x8_q8_K(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
 void ggml_gemm_iq4_xs_8x8_q8_K_generic(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
+void ggml_gemm_iq3_s_8x8_q8_K(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
+void ggml_gemm_iq3_s_8x8_q8_K_generic(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
+void ggml_gemm_q8_0_4x8_q8_0(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
+void ggml_gemm_q8_0_4x8_q8_0_generic(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
 void ggml_gemm_mxfp4_8x8_q8_0(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
 void ggml_gemm_mxfp4_8x8_q8_0_generic(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
 void quantize_row_q8_K_ref(const float * x, block_q8_K * y, int64_t k);
@@ -174,6 +190,13 @@ static void fill_packed(std::vector<block_t> & packed) {
             for (int j = 0; j < QK_K * 4; ++j) {
                 packed[i].qs[j] = (uint8_t) (rand() & 0xFF);
             }
+        } else if constexpr (std::is_same_v<block_t, block_iq3_sx8>) {
+            for (int j = 0; j < 32; ++j) {
+                packed[i].scales[j] = (uint8_t) (rand() & 0xFF);
+            }
+            for (int j = 0; j < QK_K * 4; ++j) {
+                packed[i].qs[j] = (uint8_t) (rand() & 0xFF);
+            }
         } else if constexpr (std::is_same_v<block_t, block_q6_Kx8>) {
             for (int j = 0; j < QK_K / 16 * 8; ++j) {
                 packed[i].scales[j] = (int8_t) ((rand() % 9) - 4);
@@ -210,7 +233,7 @@ static bool gemv_writes_rows(gemv_fn kernel, int n, int nc, int nr, const void *
     const int64_t out_n = (int64_t) (nr - 1) * nr + nc;
     const float sentinel = -12345.0f;
     std::vector<float> out(out_n, sentinel);
-    kernel(n, out.data(), nc, vx, vy, nr, nc);
+    kernel(n, out.data(), nr, vx, vy, nr, nc);
     // a single row fallback writes only nc values, the last output value stays untouched
     return out[out_n - 1] != sentinel;
 }
@@ -253,7 +276,7 @@ static void test_shape(gemv_fn kernel, gemv_fn ref_fn, int n, int nc, int nr) {
     }
 
     std::vector<float> out(out_n, sentinel);
-    kernel(n, out.data(), nc, packed.data(), act.data(), nr, nc);
+    kernel(n, out.data(), nr, packed.data(), act.data(), nr, nc);
 
     float max_err, rms_err, max_ref = 0.0f;
     compare_f32(ref.data(), out.data(), out_n, &max_err, &rms_err);
@@ -494,6 +517,92 @@ static void test_gemm_b32_shape(const char * fmt, gemm_fn kernel, gemm_fn ref_fn
            pass ? "OK  " : "FAIL", fmt, n, nc, nr, max_err, rms_err, max_ref);
 }
 
+// q8_0 4x8 packs four columns per block; fill the d[]/qs[] of the interleaved weights
+static void fill_q8_0x4_packed(std::vector<block_q8_0x4> & packed) {
+    for (size_t i = 0; i < packed.size(); ++i) {
+        for (int j = 0; j < 4; ++j) {
+            packed[i].d[j] = ggml_fp32_to_fp16(0.25f + rand_f32());
+        }
+        for (int j = 0; j < QK8_0 * 4; ++j) {
+            packed[i].qs[j] = (int8_t) (rand() & 0xFF);
+        }
+    }
+}
+
+// q8_0 4x8 gemv: one activation row, nc % 4 == 0
+static void test_gemv_q8_0_4x8(int n, int nc) {
+    const int nb = n / QK8_0;
+    GGML_ASSERT(n % QK8_0 == 0);
+    GGML_ASSERT(nc % 4 == 0);
+
+    std::vector<block_q8_0x4> packed((size_t) nb * (nc / 4));
+    fill_q8_0x4_packed(packed);
+
+    std::vector<block_q8_0> act((size_t) nb);
+    std::vector<float> row(n);
+    for (int i = 0; i < n; ++i) {
+        row[i] = 5.0f * (rand_f32() - 0.5f);
+    }
+    quantize_row_q8_0_generic(row.data(), act.data(), n);
+
+    std::vector<float> ref(nc);
+    std::vector<float> out(nc);
+    ggml_gemv_q8_0_4x8_q8_0_generic(n, ref.data(), nc, packed.data(), act.data(), 1, nc);
+    ggml_gemv_q8_0_4x8_q8_0(n, out.data(), nc, packed.data(), act.data(), 1, nc);
+
+    float max_err, rms_err, max_ref = 0.0f;
+    compare_f32(ref.data(), out.data(), nc, &max_err, &rms_err);
+    for (int i = 0; i < nc; ++i) {
+        max_ref = fmaxf(max_ref, fabsf(ref[i]));
+    }
+    const float tol  = 1e-4f * fmaxf(1.0f, max_ref);
+    const bool  pass = max_err <= tol;
+    if (!pass) {
+        ++n_failed;
+    }
+    printf("%s gemv q8_0 4x8 n = %4d nc = %3d : max_err = %.6g rms_err = %.6g max |ref| = %.6g\n",
+           pass ? "OK  " : "FAIL", n, nc, max_err, rms_err, max_ref);
+}
+
+// q8_0 4x8 gemm: four activation rows per interleaved block, nr % 4 == 0 and nc % 4 == 0
+static void test_gemm_q8_0_4x8(int n, int nc, int nr) {
+    const int nb = n / QK8_0;
+    GGML_ASSERT(n % QK8_0 == 0);
+    GGML_ASSERT(nc % 4 == 0);
+    GGML_ASSERT(nr % 4 == 0);
+
+    std::vector<block_q8_0x4> packed((size_t) nb * (nc / 4));
+    fill_q8_0x4_packed(packed);
+
+    std::vector<block_q8_0x4> act((size_t) (nr / 4) * nb);
+    std::vector<float> rows((size_t) 4 * n);
+    for (int y = 0; y < nr / 4; ++y) {
+        for (int i = 0; i < 4 * n; ++i) {
+            rows[i] = 5.0f * (rand_f32() - 0.5f);
+        }
+        ggml_quantize_mat_q8_0_4x8_generic(rows.data(), act.data() + (size_t) y * nb, n);
+    }
+
+    const int64_t out_n = (int64_t) nr * nc;
+    std::vector<float> ref(out_n);
+    std::vector<float> out(out_n);
+    ggml_gemm_q8_0_4x8_q8_0_generic(n, ref.data(), nc, packed.data(), act.data(), nr, nc);
+    ggml_gemm_q8_0_4x8_q8_0(n, out.data(), nc, packed.data(), act.data(), nr, nc);
+
+    float max_err, rms_err, max_ref = 0.0f;
+    compare_f32(ref.data(), out.data(), out_n, &max_err, &rms_err);
+    for (int64_t i = 0; i < out_n; ++i) {
+        max_ref = fmaxf(max_ref, fabsf(ref[i]));
+    }
+    const float tol  = 1e-4f * fmaxf(1.0f, max_ref);
+    const bool  pass = max_err <= tol;
+    if (!pass) {
+        ++n_failed;
+    }
+    printf("%s gemm q8_0 4x8 n = %4d nc = %3d nr = %2d : max_err = %.6g rms_err = %.6g max |ref| = %.6g\n",
+           pass ? "OK  " : "FAIL", n, nc, nr, max_err, rms_err, max_ref);
+}
+
 int main(void) {
     srand(42);
 
@@ -516,6 +625,7 @@ int main(void) {
                 // the IQ4_XS kernels only exist in the x86 backend
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
                 test_shape<block_iq4_xsx8>(ggml_gemv_iq4_xs_8x8_q8_K, ggml_gemv_iq4_xs_8x8_q8_K_generic, ns[i], ncs[j], nr);
+                test_shape<block_iq3_sx8>(ggml_gemv_iq3_s_8x8_q8_K, ggml_gemv_iq3_s_8x8_q8_K_generic, ns[i], ncs[j], nr);
 #endif
             }
         }
@@ -547,6 +657,7 @@ int main(void) {
                 test_gemm_shape<block_q6_Kx8>(ggml_gemm_q6_K_8x8_q8_K, ggml_gemm_q6_K_8x8_q8_K_generic, ns[i], gemm_ncs[j], gemm_nrs[k]);
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
                 test_gemm_shape<block_iq4_xsx8>(ggml_gemm_iq4_xs_8x8_q8_K, ggml_gemm_iq4_xs_8x8_q8_K_generic, ns[i], gemm_ncs[j], gemm_nrs[k]);
+                test_gemm_shape<block_iq3_sx8>(ggml_gemm_iq3_s_8x8_q8_K, ggml_gemm_iq3_s_8x8_q8_K_generic, ns[i], gemm_ncs[j], gemm_nrs[k]);
 #endif
             }
         }
@@ -559,6 +670,24 @@ int main(void) {
                 test_gemm_b32_shape<block_q4_0x8>  ("q4_0",   ggml_gemm_q4_0_8x8_q8_0,   ggml_gemm_q4_0_8x8_q8_0_generic,   ns[i], gemm_ncs[j], gemm_nrs[k]);
                 test_gemm_b32_shape<block_iq4_nlx8>("iq4_nl", ggml_gemm_iq4_nl_8x8_q8_0, ggml_gemm_iq4_nl_8x8_q8_0_generic, ns[i], gemm_ncs[j], gemm_nrs[k]);
                 test_gemm_b32_shape<block_mxfp4x8> ("mxfp4",  ggml_gemm_mxfp4_8x8_q8_0,  ggml_gemm_mxfp4_8x8_q8_0_generic,  ns[i], gemm_ncs[j], gemm_nrs[k]);
+            }
+        }
+    }
+
+    // q8_0 4x8: four columns per interleaved block, nc is a multiple of 4
+    const int q8_ncs[] = { 4, 12, 64 };
+    for (size_t i = 0; i < sizeof(ns)/sizeof(ns[0]); ++i) {
+        for (size_t j = 0; j < sizeof(q8_ncs)/sizeof(q8_ncs[0]); ++j) {
+            test_gemv_q8_0_4x8(ns[i], q8_ncs[j]);
+        }
+    }
+
+    const int q8_gemm_ncs[] = { 4, 12, 32, 64 };
+    const int q8_gemm_nrs[] = { 4, 8, 12, 16, 20, 24, 28 };
+    for (size_t i = 0; i < sizeof(ns)/sizeof(ns[0]); ++i) {
+        for (size_t j = 0; j < sizeof(q8_gemm_ncs)/sizeof(q8_gemm_ncs[0]); ++j) {
+            for (size_t k = 0; k < sizeof(q8_gemm_nrs)/sizeof(q8_gemm_nrs[0]); ++k) {
+                test_gemm_q8_0_4x8(ns[i], q8_gemm_ncs[j], q8_gemm_nrs[k]);
             }
         }
     }
