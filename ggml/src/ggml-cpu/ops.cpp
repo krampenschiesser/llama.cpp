@@ -6579,45 +6579,48 @@ template<typename T>
 static void rotate_pairs(const int64_t n, const int64_t n_offset, const float * cache, const T * src_data, T * dst_data, const int scale = 2) {
     int64_t i0 = 0;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
-    // 16 pairs at a time; the cache holds 16 cos/sin pairs as 32 interleaved floats
-    const __m512i ix_cos = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
-    const __m512i ix_sin = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
-    const __m512i ix_plo = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
-    const __m512i ix_phi = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
-    // GGML_ROPE_TYPE_NORMAL (scale == 1) rotates adjacent elements, the other modes two halves
-    const bool    adjacent = scale == 1;
-    const int64_t o_off    = adjacent ? 16 : n_offset;
-    for (; i0 + 32 <= n; i0 += 32) {
-        const int64_t ic = i0/scale;
+    // the vector path covers the types with a 16-wide conversion, bf16 uses the scalar loop
+    if constexpr (std::is_same_v<T, float> || std::is_same_v<T, ggml_fp16_t>) {
+        // 16 pairs at a time; the cache holds 16 cos/sin pairs as 32 interleaved floats
+        const __m512i ix_cos = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+        const __m512i ix_sin = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+        const __m512i ix_plo = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+        const __m512i ix_phi = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+        // GGML_ROPE_TYPE_NORMAL (scale == 1) rotates adjacent elements, the other modes two halves
+        const bool    adjacent = scale == 1;
+        const int64_t o_off    = adjacent ? 16 : n_offset;
+        for (; i0 + 32 <= n; i0 += 32) {
+            const int64_t ic = i0/scale;
 
-        const __m512 c0 = _mm512_loadu_ps(cache + i0);
-        const __m512 c1 = _mm512_loadu_ps(cache + i0 + 16);
-        const __m512 vcos = _mm512_permutex2var_ps(c0, ix_cos, c1);
-        const __m512 vsin = _mm512_permutex2var_ps(c0, ix_sin, c1);
+            const __m512 c0 = _mm512_loadu_ps(cache + i0);
+            const __m512 c1 = _mm512_loadu_ps(cache + i0 + 16);
+            const __m512 vcos = _mm512_permutex2var_ps(c0, ix_cos, c1);
+            const __m512 vsin = _mm512_permutex2var_ps(c0, ix_sin, c1);
 
-        // adjacent mode reads x0/x1 from one interleaved window, the other modes from two halves
-        __m512 s0, s1;
-        if constexpr (std::is_same_v<T, float>) {
-            s0 = _mm512_loadu_ps(src_data + ic);
-            s1 = _mm512_loadu_ps(src_data + ic + o_off);
-        } else {
-            s0 = ggml_v_f16_to_f32(src_data + ic);
-            s1 = ggml_v_f16_to_f32(src_data + ic + o_off);
-        }
-        const __m512 vx0 = adjacent ? _mm512_permutex2var_ps(s0, ix_cos, s1) : s0;
-        const __m512 vx1 = adjacent ? _mm512_permutex2var_ps(s0, ix_sin, s1) : s1;
+            // adjacent mode reads x0/x1 from one interleaved window, the other modes from two halves
+            __m512 s0, s1;
+            if constexpr (std::is_same_v<T, float>) {
+                s0 = _mm512_loadu_ps(src_data + ic);
+                s1 = _mm512_loadu_ps(src_data + ic + o_off);
+            } else {
+                s0 = ggml_v_f16_to_f32(src_data + ic);
+                s1 = ggml_v_f16_to_f32(src_data + ic + o_off);
+            }
+            const __m512 vx0 = adjacent ? _mm512_permutex2var_ps(s0, ix_cos, s1) : s0;
+            const __m512 vx1 = adjacent ? _mm512_permutex2var_ps(s0, ix_sin, s1) : s1;
 
-        const __m512 o0 = _mm512_fmsub_ps(vx0, vcos, _mm512_mul_ps(vx1, vsin));
-        const __m512 o1 = _mm512_fmadd_ps(vx0, vsin, _mm512_mul_ps(vx1, vcos));
+            const __m512 o0 = _mm512_fmsub_ps(vx0, vcos, _mm512_mul_ps(vx1, vsin));
+            const __m512 o1 = _mm512_fmadd_ps(vx0, vsin, _mm512_mul_ps(vx1, vcos));
 
-        const __m512 r0 = adjacent ? _mm512_permutex2var_ps(o0, ix_plo, o1) : o0;
-        const __m512 r1 = adjacent ? _mm512_permutex2var_ps(o0, ix_phi, o1) : o1;
-        if constexpr (std::is_same_v<T, float>) {
-            _mm512_storeu_ps(dst_data + ic,           r0);
-            _mm512_storeu_ps(dst_data + ic + o_off,   r1);
-        } else {
-            ggml_v_f32_to_f16(dst_data + ic,          r0);
-            ggml_v_f32_to_f16(dst_data + ic + o_off,  r1);
+            const __m512 r0 = adjacent ? _mm512_permutex2var_ps(o0, ix_plo, o1) : o0;
+            const __m512 r1 = adjacent ? _mm512_permutex2var_ps(o0, ix_phi, o1) : o1;
+            if constexpr (std::is_same_v<T, float>) {
+                _mm512_storeu_ps(dst_data + ic,           r0);
+                _mm512_storeu_ps(dst_data + ic + o_off,   r1);
+            } else {
+                ggml_v_f32_to_f16(dst_data + ic,          r0);
+                ggml_v_f32_to_f16(dst_data + ic + o_off,  r1);
+            }
         }
     }
 #endif
@@ -9428,7 +9431,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1)*bias_idxs->nb[1]) : nullptr;
 
         // online softmax / attention
-        // loop over n_kv and n_head_kv in groups of 4 rows, so VKQ is rescaled once per group
+        // loop over n_kv and n_head_kv
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
         for (int64_t ic = ic_start; ic < ic_end; ++ic) {
@@ -9458,9 +9461,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                 s = logit_softcap*tanhf(s);
             }
 
-            if (Mnew > M) {
-                // new maximum: V = V*expf(Mold - Mnew), done once for the whole group
-                const float ms = expf(M - Mnew);
+            s += mv; // apply mask
 
             const float Mold = M;
 
@@ -9492,8 +9493,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                 ggml_vec_mad_f32(DV, VKQ32, (const float *) v_data, vs);
             }
 
-                S += vs; // increment sum with partial sum
-            }
+            S = S*ms + vs; // scale and increment sum with partial sum
         }
 
         // sinks - apply only on the first kv-chunk
@@ -10271,7 +10271,7 @@ static inline void ggml_fa_decode_scores(
         }
         if (k_f16) {
             for (int64_t d = 0; d < DK; d += 16) {
-                const __m512 qv = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)((const ggml_fp16_t *) Q_q + d)));
+                const __m512 qv = _mm512_loadu_ps(pq + d);
                 for (int r = 0; r < n; ++r) {
                     const __m512 kv = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)((const ggml_fp16_t *) krow[r] + d)));
                     kacc[r] = _mm512_fmadd_ps(kv, qv, kacc[r]);
@@ -12924,7 +12924,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
         // the fused kernel below reads s_in and writes s_out, so only the fallback needs the copy
-        const bool gdn_fused = (S_v % 64 == 0);
+        const bool gdn_fused = (S_v % 64 == 0) && !keep;
         if (!gdn_fused)
 #endif
         {
