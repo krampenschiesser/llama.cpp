@@ -170,20 +170,32 @@ void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * 
 
 #undef LOAD
 #elif defined(__AVX2__) || defined(__AVX__)
+#if defined(__AVXNECONVERT__)
+#define LOAD_EVEN(p) _mm256_cvtneebf16_ps((const __m256bh *)(p))
+#define LOAD_ODD(p)  _mm256_cvtneobf16_ps((const __m256bh *)(p))
+#else
 #if defined(__AVX2__)
 #define LOAD(p) _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(p))), 16))
 #else
 #define LOAD(p) _mm256_castsi256_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(_mm_slli_epi32(_mm_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(p))), 16)), (_mm_slli_epi32(_mm_cvtepu16_epi32(_mm_bsrli_si128(_mm_loadu_si128((const __m128i *)(p)), 8)), 16)), 1))
+#endif
 #endif
     __m256 c1 = _mm256_setzero_ps();
     __m256 c2 = _mm256_setzero_ps();
     __m256 c3 = _mm256_setzero_ps();
     __m256 c4 = _mm256_setzero_ps();
     for (; i + 32 <= n; i += 32) {
+#if defined(__AVXNECONVERT__)
+        c1 = _mm256_add_ps(_mm256_mul_ps(LOAD_EVEN(x + i), LOAD_EVEN(y + i)), c1);
+        c2 = _mm256_add_ps(_mm256_mul_ps(LOAD_ODD(x + i), LOAD_ODD(y + i)), c2);
+        c3 = _mm256_add_ps(_mm256_mul_ps(LOAD_EVEN(x + i + 16), LOAD_EVEN(y + i + 16)), c3);
+        c4 = _mm256_add_ps(_mm256_mul_ps(LOAD_ODD(x + i + 16), LOAD_ODD(y + i + 16)), c4);
+#else
         c1 = _mm256_add_ps(_mm256_mul_ps(LOAD(x + i), LOAD(y + i)), c1);
         c2 = _mm256_add_ps(_mm256_mul_ps(LOAD(x + i + 8), LOAD(y + i + 8)), c2);
         c3 = _mm256_add_ps(_mm256_mul_ps(LOAD(x + i + 16), LOAD(y + i + 16)), c3);
         c4 = _mm256_add_ps(_mm256_mul_ps(LOAD(x + i + 24), LOAD(y + i + 24)), c4);
+#endif
     }
     __m128 g;
     c1 = _mm256_add_ps(_mm256_add_ps(c1, c3),
@@ -195,6 +207,8 @@ void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * 
     sumf += (ggml_float)_mm_cvtss_f32(g);
 
 #undef LOAD
+#undef LOAD_EVEN
+#undef LOAD_ODD
 #elif defined(__riscv_v) && defined(__riscv_zvfbfwma)
     size_t vl = __riscv_vsetvlmax_e32m4();
 

@@ -86,6 +86,9 @@ struct cpuid_x86 {
     bool AVX512_FP16(void) { return f_7_edx[23]; }
     bool AVX512_BF16(void) { return f_7_1_eax[5]; }
     bool AVX_VNNI(void) { return f_7_1_eax[4]; }
+    bool AVX_VNNI_INT8(void) { return f_7_1_edx[4]; }
+    bool AVX_VNNI_INT16(void) { return f_7_1_edx[10]; }
+    bool AVX_NE_CONVERT(void) { return f_7_1_edx[5]; }
 
     bool AMX_TILE(void) { return f_7_edx[24]; }
     bool AMX_INT8(void) { return f_7_edx[25]; }
@@ -153,6 +156,7 @@ struct cpuid_x86 {
             f_7_edx = data[7][3];
             cpuidex(cpui.data(), 7, 1);
             f_7_1_eax = cpui[0];
+            f_7_1_edx = cpui[3];
         }
 
         // calling __cpuid with 0x80000000 as the function_id argument
@@ -192,6 +196,7 @@ struct cpuid_x86 {
     std::bitset<32> f_7_ecx;
     std::bitset<32> f_7_edx;
     std::bitset<32> f_7_1_eax;
+    std::bitset<32> f_7_1_edx;
     std::bitset<32> f_81_ecx;
     std::bitset<32> f_81_edx;
 };
@@ -299,49 +304,62 @@ static int ggml_backend_cpu_x86_score() {
     if (!is.AVX_VNNI()) { return 0; }
     score += 1<<6;
 #endif
+    // keep the AVX2-family extensions below the AVX512 bits
+#ifdef GGML_AVX_VNNI_INT8
+    if (!is.AVX_VNNI_INT8()) { return 0; }
+    score += 1<<7;
+#endif
+#ifdef GGML_AVX_VNNI_INT16
+    if (!is.AVX_VNNI_INT16()) { return 0; }
+    score += 1<<8;
+#endif
+#ifdef GGML_AVX_NE_CONVERT
+    if (!is.AVX_NE_CONVERT()) { return 0; }
+    score += 1<<9;
+#endif
 #ifdef GGML_AVX512
     if (!is.AVX512F()) { return 0; }
     if (!is.AVX512CD()) { return 0; }
     if (!is.AVX512VL()) { return 0; }
     if (!is.AVX512DQ()) { return 0; }
     if (!is.AVX512BW()) { return 0; }
-    score += 1<<7;
+    score += 1<<10;
 #endif
 #ifdef GGML_AVX512_VBMI
     if (!is.AVX512_VBMI()) { return 0; }
-    score += 1<<8;
+    score += 1<<11;
 #endif
 #ifdef GGML_AVX512_BF16
     if (!is.AVX512_BF16()) { return 0; }
-    score += 1<<9;
+    score += 1<<12;
 #endif
 #ifdef GGML_AVX512_VNNI
     if (!is.AVX512_VNNI()) { return 0; }
-    score += 1<<10;
+    score += 1<<13;
 #endif
 #ifdef GGML_AMX_INT8
     if (!is.AMX_INT8()) { return 0; }
-    score += 1<<11;
+    score += 1<<14;
 #endif
 #ifdef GGML_AVX512_VBMI2
     if (!is.AVX512_VBMI2()) { return 0; }
-    score += 1<<12;
+    score += 1<<15;
 #endif
 #ifdef GGML_AVX512_BITALG
     if (!is.AVX512_BITALG()) { return 0; }
-    score += 1<<13;
+    score += 1<<16;
 #endif
 #ifdef GGML_AVX512_VPOPCNTDQ
     if (!is.AVX512_VPOPCNTDQ()) { return 0; }
-    score += 1<<14;
+    score += 1<<17;
 #endif
 #ifdef GGML_AVX512_IFMA
     if (!is.AVX512_IFMA()) { return 0; }
-    score += 1<<15;
+    score += 1<<18;
 #endif
 #ifdef GGML_GFNI
     if (!is.GFNI()) { return 0; }
-    score += 1<<16;
+    score += 1<<19;
 #endif
 
     return score;
