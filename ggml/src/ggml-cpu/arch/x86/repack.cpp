@@ -202,6 +202,20 @@ static inline __m256i mul_sum_i8_pairs_acc_int32x8(const __m256i acc, const __m2
     return mul_sum_us8_pairs_acc_int32x8(acc, ax, sy);
 #endif
 }
+
+// x must be in [0, 32767]: the VNNI form treats it as unsigned
+// GCC 14 only has the _avx suffix name, Clang only has the plain name
+static inline __m256i mul_sum_us16_pairs_acc_int32x8(const __m256i acc, const __m256i x, const __m256i y) {
+#if defined(__AVXVNNIINT16__)
+#if defined(__clang__)
+    return _mm256_dpwusd_epi32(acc, x, y);
+#else
+    return _mm256_dpwusd_avx_epi32(acc, x, y);
+#endif
+#else
+    return _mm256_add_epi32(acc, _mm256_madd_epi16(x, y));
+#endif
+}
 #endif
 
 #if defined(__AVX512F__) && defined(__AVX512BW__)
@@ -1054,7 +1068,6 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
                     __m512i iacc_mat_10 = _mm512_add_epi32(iacc_mat_10_sp1, iacc_mat_10_sp2);
                     __m512i iacc_mat_11 = _mm512_add_epi32(iacc_mat_11_sp1, iacc_mat_11_sp2);
 
-
                     // Straighten out to make 4 row vectors
                     __m512i iacc_row_0 = _mm512_mask_blend_epi32(0xCCCC, iacc_mat_00, _mm512_shuffle_epi32(iacc_mat_01, (_MM_PERM_ENUM)78));
                     __m512i iacc_row_1 = _mm512_mask_blend_epi32(0xCCCC, _mm512_shuffle_epi32(iacc_mat_00, (_MM_PERM_ENUM)78), iacc_mat_01);
@@ -1801,7 +1814,7 @@ static inline void gemv_q4_K_8x8_q8_K_256(const block_q8_K * a, const block_q4_K
         // Broadcast the bsums of the two sub blocks  of the iteration of Q8_K across the vector
         // Multiply-Add with corresponding mins of Q4_Kx8 with bsums
         const __m256i q8s_sb = _mm256_shuffle_epi32(q8s, 0);
-        const __m256i iacc_min_sb = _mm256_madd_epi16(q8s_sb, mins_01);
+        const __m256i iacc_min_sb = mul_sum_us16_pairs_acc_int32x8(_mm256_setzero_si256(), mins_01, q8s_sb);
         q8s = _mm256_bsrli_epi128(q8s, 4);
 
         // Accumulate for the complete block
@@ -2911,6 +2924,7 @@ void ggml_gemv_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
                     __m256i iacc_5 = _mm256_setzero_si256();
                     __m256i iacc_6 = _mm256_setzero_si256();
                     __m256i iacc_7 = _mm256_setzero_si256();
+                    __m256i iacc_sb = _mm256_setzero_si256();
 
                     // Dot product done within 32 bit lanes and accumulated in the same vector
                     // First done for 0th sub block and then for seven (1st - 7th) other sub blocks processed for each sb (sb < QK_K/128 loop)                    // B0(0-3) B4(0-3) B1(0-3) B5(0-3) B2(0-3) B6(0-3) B3(0-3) B7(0-3) with A0(0-3)
@@ -2924,7 +2938,7 @@ void ggml_gemv_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
                     iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_01 ,_mm256_shuffle_epi32(rhs_vec_4567_01, 177), 170), _mm256_shuffle_epi32(lhs_vec_0, 170)));
                     iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_01, 177) ,rhs_vec_4567_01, 170), _mm256_shuffle_epi32(lhs_vec_0, 255)));
 
-                    iacc_0 = _mm256_madd_epi16(iacc_0, scales_0);
+                    iacc_sb = mul_sum_us16_pairs_acc_int32x8(iacc_sb, scales_0, iacc_0);
 
                     iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_10 ,_mm256_shuffle_epi32(rhs_vec_4567_10, 177), 170), _mm256_shuffle_epi32(lhs_vec_1, 0)));
                     iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_10, 177) ,rhs_vec_4567_10, 170), _mm256_shuffle_epi32(lhs_vec_1, 85)));
@@ -2932,7 +2946,7 @@ void ggml_gemv_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
                     iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_11 ,_mm256_shuffle_epi32(rhs_vec_4567_11, 177), 170), _mm256_shuffle_epi32(lhs_vec_1, 170)));
                     iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_11, 177) ,rhs_vec_4567_11, 170), _mm256_shuffle_epi32(lhs_vec_1, 255)));
 
-                    iacc_1 = _mm256_madd_epi16(iacc_1, scales_1);
+                    iacc_sb = mul_sum_us16_pairs_acc_int32x8(iacc_sb, scales_1, iacc_1);
 
                     iacc_2 = _mm256_add_epi16(iacc_2, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_20 ,_mm256_shuffle_epi32(rhs_vec_4567_20, 177), 170), _mm256_shuffle_epi32(lhs_vec_2, 0)));
                     iacc_2 = _mm256_add_epi16(iacc_2, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_20, 177) ,rhs_vec_4567_20, 170), _mm256_shuffle_epi32(lhs_vec_2, 85)));
@@ -2940,7 +2954,7 @@ void ggml_gemv_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
                     iacc_2 = _mm256_add_epi16(iacc_2, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_21 ,_mm256_shuffle_epi32(rhs_vec_4567_21, 177), 170), _mm256_shuffle_epi32(lhs_vec_2, 170)));
                     iacc_2 = _mm256_add_epi16(iacc_2, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_21, 177) ,rhs_vec_4567_21, 170), _mm256_shuffle_epi32(lhs_vec_2, 255)));
 
-                    iacc_2 = _mm256_madd_epi16(iacc_2, scales_2);
+                    iacc_sb = mul_sum_us16_pairs_acc_int32x8(iacc_sb, scales_2, iacc_2);
 
                     iacc_3 = _mm256_add_epi16(iacc_3, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_30 ,_mm256_shuffle_epi32(rhs_vec_4567_30, 177), 170), _mm256_shuffle_epi32(lhs_vec_3, 0)));
                     iacc_3 = _mm256_add_epi16(iacc_3, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_30, 177) ,rhs_vec_4567_30, 170), _mm256_shuffle_epi32(lhs_vec_3, 85)));
@@ -2948,7 +2962,7 @@ void ggml_gemv_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
                     iacc_3 = _mm256_add_epi16(iacc_3, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_31 ,_mm256_shuffle_epi32(rhs_vec_4567_31, 177), 170), _mm256_shuffle_epi32(lhs_vec_3, 170)));
                     iacc_3 = _mm256_add_epi16(iacc_3, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_31, 177) ,rhs_vec_4567_31, 170), _mm256_shuffle_epi32(lhs_vec_3, 255)));
 
-                    iacc_3 = _mm256_madd_epi16(iacc_3, scales_3);
+                    iacc_sb = mul_sum_us16_pairs_acc_int32x8(iacc_sb, scales_3, iacc_3);
 
                     iacc_4 = _mm256_add_epi16(iacc_4, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_40 ,_mm256_shuffle_epi32(rhs_vec_4567_40, 177), 170), _mm256_shuffle_epi32(lhs_vec_4, 0)));
                     iacc_4 = _mm256_add_epi16(iacc_4, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_40, 177) ,rhs_vec_4567_40, 170), _mm256_shuffle_epi32(lhs_vec_4, 85)));
@@ -2956,7 +2970,7 @@ void ggml_gemv_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
                     iacc_4 = _mm256_add_epi16(iacc_4, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_41 ,_mm256_shuffle_epi32(rhs_vec_4567_41, 177), 170), _mm256_shuffle_epi32(lhs_vec_4, 170)));
                     iacc_4 = _mm256_add_epi16(iacc_4, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_41, 177) ,rhs_vec_4567_41, 170), _mm256_shuffle_epi32(lhs_vec_4, 255)));
 
-                    iacc_4 = _mm256_madd_epi16(iacc_4, scales_4);
+                    iacc_sb = mul_sum_us16_pairs_acc_int32x8(iacc_sb, scales_4, iacc_4);
 
                     iacc_5 = _mm256_add_epi16(iacc_5, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_50 ,_mm256_shuffle_epi32(rhs_vec_4567_50, 177), 170), _mm256_shuffle_epi32(lhs_vec_5, 0)));
                     iacc_5 = _mm256_add_epi16(iacc_5, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_50, 177) ,rhs_vec_4567_50, 170), _mm256_shuffle_epi32(lhs_vec_5, 85)));
@@ -2964,7 +2978,7 @@ void ggml_gemv_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
                     iacc_5 = _mm256_add_epi16(iacc_5, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_51 ,_mm256_shuffle_epi32(rhs_vec_4567_51, 177), 170), _mm256_shuffle_epi32(lhs_vec_5, 170)));
                     iacc_5 = _mm256_add_epi16(iacc_5, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_51, 177) ,rhs_vec_4567_51, 170), _mm256_shuffle_epi32(lhs_vec_5, 255)));
 
-                    iacc_5 = _mm256_madd_epi16(iacc_5, scales_5);
+                    iacc_sb = mul_sum_us16_pairs_acc_int32x8(iacc_sb, scales_5, iacc_5);
 
                     iacc_6 = _mm256_add_epi16(iacc_6, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_60 ,_mm256_shuffle_epi32(rhs_vec_4567_60, 177), 170), _mm256_shuffle_epi32(lhs_vec_6, 0)));
                     iacc_6 = _mm256_add_epi16(iacc_6, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_60, 177) ,rhs_vec_4567_60, 170), _mm256_shuffle_epi32(lhs_vec_6, 85)));
@@ -2972,7 +2986,7 @@ void ggml_gemv_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
                     iacc_6 = _mm256_add_epi16(iacc_6, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_61 ,_mm256_shuffle_epi32(rhs_vec_4567_61, 177), 170), _mm256_shuffle_epi32(lhs_vec_6, 170)));
                     iacc_6 = _mm256_add_epi16(iacc_6, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_61, 177) ,rhs_vec_4567_61, 170), _mm256_shuffle_epi32(lhs_vec_6, 255)));
 
-                    iacc_6 = _mm256_madd_epi16(iacc_6, scales_6);
+                    iacc_sb = mul_sum_us16_pairs_acc_int32x8(iacc_sb, scales_6, iacc_6);
 
                     iacc_7 = _mm256_add_epi16(iacc_7, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_70 ,_mm256_shuffle_epi32(rhs_vec_4567_70, 177), 170), _mm256_shuffle_epi32(lhs_vec_7, 0)));
                     iacc_7 = _mm256_add_epi16(iacc_7, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_70, 177) ,rhs_vec_4567_70, 170), _mm256_shuffle_epi32(lhs_vec_7, 85)));
@@ -2980,10 +2994,7 @@ void ggml_gemv_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
                     iacc_7 = _mm256_add_epi16(iacc_7, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_71 ,_mm256_shuffle_epi32(rhs_vec_4567_71, 177), 170), _mm256_shuffle_epi32(lhs_vec_7, 170)));
                     iacc_7 = _mm256_add_epi16(iacc_7, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_71, 177) ,rhs_vec_4567_71, 170), _mm256_shuffle_epi32(lhs_vec_7, 255)));
 
-                    iacc_7 = _mm256_madd_epi16(iacc_7, scales_7);
-
-                    // Accumulate the iacc value for one sb
-                    __m256i iacc_sb = _mm256_add_epi32(_mm256_add_epi32(_mm256_add_epi32(iacc_0, iacc_1), _mm256_add_epi32(iacc_2, iacc_3)), _mm256_add_epi32(_mm256_add_epi32(iacc_4, iacc_5), _mm256_add_epi32(iacc_6, iacc_7)));
+                    iacc_sb = mul_sum_us16_pairs_acc_int32x8(iacc_sb, scales_7, iacc_7);
 
                     __m128i q8sums = _mm_loadu_si128((const __m128i *)(a_ptr[b].bsums + sb * 8));
                     __m256i q8s = _mm256_castsi128_si256(q8sums);
@@ -2991,12 +3002,11 @@ void ggml_gemv_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
                     // Broadcast the bsums of the two corresponding subblocks of q8_k
                     // Multiply-Add with corresponding mins of Q2_Kx8 with bsums
-                    __m256i iacc_min_sb_01 = _mm256_madd_epi16(_mm256_shuffle_epi32(q8s, 0), mins_01);
-                    __m256i iacc_min_sb_23 = _mm256_madd_epi16(_mm256_shuffle_epi32(q8s, 85), mins_23);
-                    __m256i iacc_min_sb_45 = _mm256_madd_epi16(_mm256_shuffle_epi32(q8s, 170), mins_45);
-                    __m256i iacc_min_sb_67 = _mm256_madd_epi16(_mm256_shuffle_epi32(q8s, 255), mins_67);
-
-                    __m256i iacc_min_sb = _mm256_add_epi32(_mm256_add_epi32(iacc_min_sb_01, iacc_min_sb_23), _mm256_add_epi32(iacc_min_sb_45,iacc_min_sb_67));
+                    __m256i iacc_min_sb = _mm256_setzero_si256();
+                    iacc_min_sb = mul_sum_us16_pairs_acc_int32x8(iacc_min_sb, mins_01, _mm256_shuffle_epi32(q8s, 0));
+                    iacc_min_sb = mul_sum_us16_pairs_acc_int32x8(iacc_min_sb, mins_23, _mm256_shuffle_epi32(q8s, 85));
+                    iacc_min_sb = mul_sum_us16_pairs_acc_int32x8(iacc_min_sb, mins_45, _mm256_shuffle_epi32(q8s, 170));
+                    iacc_min_sb = mul_sum_us16_pairs_acc_int32x8(iacc_min_sb, mins_67, _mm256_shuffle_epi32(q8s, 255));
 
                     // Accumulate for the complete block
                     iacc_b = _mm256_add_epi32(iacc_b, iacc_sb);
@@ -6279,50 +6289,50 @@ void ggml_gemm_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
                         __m256i iacc_mat_11_7 = _mm256_add_epi16(iacc_mat_11_7_sp1, iacc_mat_11_7_sp2);
 
                         // Output of both shuffle patterns are added in order to sum dot product outputs of all 32 values in block
-                        iacc_mat_00_0 = _mm256_madd_epi16(iacc_mat_00_0, scale_0145_0);
-                        iacc_mat_01_0 = _mm256_madd_epi16(iacc_mat_01_0, scale_2367_0);
-                        iacc_mat_10_0 = _mm256_madd_epi16(iacc_mat_10_0, scale_0145_0);
-                        iacc_mat_11_0 = _mm256_madd_epi16(iacc_mat_11_0, scale_2367_0);
+                        __m256i iacc_mat_00 = _mm256_setzero_si256();
+                        __m256i iacc_mat_01 = _mm256_setzero_si256();
+                        __m256i iacc_mat_10 = _mm256_setzero_si256();
+                        __m256i iacc_mat_11 = _mm256_setzero_si256();
 
-                        iacc_mat_00_1 = _mm256_madd_epi16(iacc_mat_00_1, scale_0145_1);
-                        iacc_mat_01_1 = _mm256_madd_epi16(iacc_mat_01_1, scale_2367_1);
-                        iacc_mat_10_1 = _mm256_madd_epi16(iacc_mat_10_1, scale_0145_1);
-                        iacc_mat_11_1 = _mm256_madd_epi16(iacc_mat_11_1, scale_2367_1);
+                        iacc_mat_00 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_00, scale_0145_0, iacc_mat_00_0);
+                        iacc_mat_01 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_01, scale_2367_0, iacc_mat_01_0);
+                        iacc_mat_10 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_10, scale_0145_0, iacc_mat_10_0);
+                        iacc_mat_11 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_11, scale_2367_0, iacc_mat_11_0);
 
-                        iacc_mat_00_2 = _mm256_madd_epi16(iacc_mat_00_2, scale_0145_2);
-                        iacc_mat_01_2 = _mm256_madd_epi16(iacc_mat_01_2, scale_2367_2);
-                        iacc_mat_10_2 = _mm256_madd_epi16(iacc_mat_10_2, scale_0145_2);
-                        iacc_mat_11_2 = _mm256_madd_epi16(iacc_mat_11_2, scale_2367_2);
+                        iacc_mat_00 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_00, scale_0145_1, iacc_mat_00_1);
+                        iacc_mat_01 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_01, scale_2367_1, iacc_mat_01_1);
+                        iacc_mat_10 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_10, scale_0145_1, iacc_mat_10_1);
+                        iacc_mat_11 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_11, scale_2367_1, iacc_mat_11_1);
 
-                        iacc_mat_00_3 = _mm256_madd_epi16(iacc_mat_00_3, scale_0145_3);
-                        iacc_mat_01_3 = _mm256_madd_epi16(iacc_mat_01_3, scale_2367_3);
-                        iacc_mat_10_3 = _mm256_madd_epi16(iacc_mat_10_3, scale_0145_3);
-                        iacc_mat_11_3 = _mm256_madd_epi16(iacc_mat_11_3, scale_2367_3);
+                        iacc_mat_00 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_00, scale_0145_2, iacc_mat_00_2);
+                        iacc_mat_01 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_01, scale_2367_2, iacc_mat_01_2);
+                        iacc_mat_10 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_10, scale_0145_2, iacc_mat_10_2);
+                        iacc_mat_11 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_11, scale_2367_2, iacc_mat_11_2);
 
-                        iacc_mat_00_4 = _mm256_madd_epi16(iacc_mat_00_4, scale_0145_4);
-                        iacc_mat_01_4 = _mm256_madd_epi16(iacc_mat_01_4, scale_2367_4);
-                        iacc_mat_10_4 = _mm256_madd_epi16(iacc_mat_10_4, scale_0145_4);
-                        iacc_mat_11_4 = _mm256_madd_epi16(iacc_mat_11_4, scale_2367_4);
+                        iacc_mat_00 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_00, scale_0145_3, iacc_mat_00_3);
+                        iacc_mat_01 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_01, scale_2367_3, iacc_mat_01_3);
+                        iacc_mat_10 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_10, scale_0145_3, iacc_mat_10_3);
+                        iacc_mat_11 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_11, scale_2367_3, iacc_mat_11_3);
 
-                        iacc_mat_00_5 = _mm256_madd_epi16(iacc_mat_00_5, scale_0145_5);
-                        iacc_mat_01_5 = _mm256_madd_epi16(iacc_mat_01_5, scale_2367_5);
-                        iacc_mat_10_5 = _mm256_madd_epi16(iacc_mat_10_5, scale_0145_5);
-                        iacc_mat_11_5 = _mm256_madd_epi16(iacc_mat_11_5, scale_2367_5);
+                        iacc_mat_00 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_00, scale_0145_4, iacc_mat_00_4);
+                        iacc_mat_01 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_01, scale_2367_4, iacc_mat_01_4);
+                        iacc_mat_10 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_10, scale_0145_4, iacc_mat_10_4);
+                        iacc_mat_11 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_11, scale_2367_4, iacc_mat_11_4);
 
-                        iacc_mat_00_6 = _mm256_madd_epi16(iacc_mat_00_6, scale_0145_6);
-                        iacc_mat_01_6 = _mm256_madd_epi16(iacc_mat_01_6, scale_2367_6);
-                        iacc_mat_10_6 = _mm256_madd_epi16(iacc_mat_10_6, scale_0145_6);
-                        iacc_mat_11_6 = _mm256_madd_epi16(iacc_mat_11_6, scale_2367_6);
+                        iacc_mat_00 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_00, scale_0145_5, iacc_mat_00_5);
+                        iacc_mat_01 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_01, scale_2367_5, iacc_mat_01_5);
+                        iacc_mat_10 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_10, scale_0145_5, iacc_mat_10_5);
+                        iacc_mat_11 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_11, scale_2367_5, iacc_mat_11_5);
 
-                        iacc_mat_00_7 = _mm256_madd_epi16(iacc_mat_00_7, scale_0145_7);
-                        iacc_mat_01_7 = _mm256_madd_epi16(iacc_mat_01_7, scale_2367_7);
-                        iacc_mat_10_7 = _mm256_madd_epi16(iacc_mat_10_7, scale_0145_7);
-                        iacc_mat_11_7 = _mm256_madd_epi16(iacc_mat_11_7, scale_2367_7);
+                        iacc_mat_00 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_00, scale_0145_6, iacc_mat_00_6);
+                        iacc_mat_01 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_01, scale_2367_6, iacc_mat_01_6);
+                        iacc_mat_10 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_10, scale_0145_6, iacc_mat_10_6);
+                        iacc_mat_11 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_11, scale_2367_6, iacc_mat_11_6);
 
-                        __m256i iacc_mat_00 = _mm256_add_epi32(_mm256_add_epi32(_mm256_add_epi32(iacc_mat_00_0, iacc_mat_00_1), _mm256_add_epi32(iacc_mat_00_2, iacc_mat_00_3)), _mm256_add_epi32(_mm256_add_epi32(iacc_mat_00_4, iacc_mat_00_5), _mm256_add_epi32(iacc_mat_00_6, iacc_mat_00_7)));
-                        __m256i iacc_mat_01 = _mm256_add_epi32(_mm256_add_epi32(_mm256_add_epi32(iacc_mat_01_0, iacc_mat_01_1), _mm256_add_epi32(iacc_mat_01_2, iacc_mat_01_3)), _mm256_add_epi32(_mm256_add_epi32(iacc_mat_01_4, iacc_mat_01_5), _mm256_add_epi32(iacc_mat_01_6, iacc_mat_01_7)));
-                        __m256i iacc_mat_10 = _mm256_add_epi32(_mm256_add_epi32(_mm256_add_epi32(iacc_mat_10_0, iacc_mat_10_1), _mm256_add_epi32(iacc_mat_10_2, iacc_mat_10_3)), _mm256_add_epi32(_mm256_add_epi32(iacc_mat_10_4, iacc_mat_10_5), _mm256_add_epi32(iacc_mat_10_6, iacc_mat_10_7)));
-                        __m256i iacc_mat_11 = _mm256_add_epi32(_mm256_add_epi32(_mm256_add_epi32(iacc_mat_11_0, iacc_mat_11_1), _mm256_add_epi32(iacc_mat_11_2, iacc_mat_11_3)), _mm256_add_epi32(_mm256_add_epi32(iacc_mat_11_4, iacc_mat_11_5), _mm256_add_epi32(iacc_mat_11_6, iacc_mat_11_7)));
+                        iacc_mat_00 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_00, scale_0145_7, iacc_mat_00_7);
+                        iacc_mat_01 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_01, scale_2367_7, iacc_mat_01_7);
+                        iacc_mat_10 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_10, scale_0145_7, iacc_mat_10_7);
+                        iacc_mat_11 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_11, scale_2367_7, iacc_mat_11_7);
 
                         // Straighten out to make 4 row vectors
                         __m256i iacc_row_0 = _mm256_blend_epi32(iacc_mat_00, _mm256_shuffle_epi32(iacc_mat_01, 78), 204);
@@ -6951,50 +6961,50 @@ void ggml_gemm_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
                     __m256i iacc_mat_11_7 = _mm256_add_epi16(iacc_mat_11_7_sp1, iacc_mat_11_7_sp2);
 
                     // Output of both shuffle patterns are added in order to sum dot product outputs of all 32 values in block
-                    iacc_mat_00_0 = _mm256_madd_epi16(iacc_mat_00_0, scale_0145_0);
-                    iacc_mat_01_0 = _mm256_madd_epi16(iacc_mat_01_0, scale_2367_0);
-                    iacc_mat_10_0 = _mm256_madd_epi16(iacc_mat_10_0, scale_0145_0);
-                    iacc_mat_11_0 = _mm256_madd_epi16(iacc_mat_11_0, scale_2367_0);
+                    __m256i iacc_mat_00 = _mm256_setzero_si256();
+                    __m256i iacc_mat_01 = _mm256_setzero_si256();
+                    __m256i iacc_mat_10 = _mm256_setzero_si256();
+                    __m256i iacc_mat_11 = _mm256_setzero_si256();
 
-                    iacc_mat_00_1 = _mm256_madd_epi16(iacc_mat_00_1, scale_0145_1);
-                    iacc_mat_01_1 = _mm256_madd_epi16(iacc_mat_01_1, scale_2367_1);
-                    iacc_mat_10_1 = _mm256_madd_epi16(iacc_mat_10_1, scale_0145_1);
-                    iacc_mat_11_1 = _mm256_madd_epi16(iacc_mat_11_1, scale_2367_1);
+                    iacc_mat_00 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_00, scale_0145_0, iacc_mat_00_0);
+                    iacc_mat_01 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_01, scale_2367_0, iacc_mat_01_0);
+                    iacc_mat_10 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_10, scale_0145_0, iacc_mat_10_0);
+                    iacc_mat_11 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_11, scale_2367_0, iacc_mat_11_0);
 
-                    iacc_mat_00_2 = _mm256_madd_epi16(iacc_mat_00_2, scale_0145_2);
-                    iacc_mat_01_2 = _mm256_madd_epi16(iacc_mat_01_2, scale_2367_2);
-                    iacc_mat_10_2 = _mm256_madd_epi16(iacc_mat_10_2, scale_0145_2);
-                    iacc_mat_11_2 = _mm256_madd_epi16(iacc_mat_11_2, scale_2367_2);
+                    iacc_mat_00 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_00, scale_0145_1, iacc_mat_00_1);
+                    iacc_mat_01 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_01, scale_2367_1, iacc_mat_01_1);
+                    iacc_mat_10 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_10, scale_0145_1, iacc_mat_10_1);
+                    iacc_mat_11 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_11, scale_2367_1, iacc_mat_11_1);
 
-                    iacc_mat_00_3 = _mm256_madd_epi16(iacc_mat_00_3, scale_0145_3);
-                    iacc_mat_01_3 = _mm256_madd_epi16(iacc_mat_01_3, scale_2367_3);
-                    iacc_mat_10_3 = _mm256_madd_epi16(iacc_mat_10_3, scale_0145_3);
-                    iacc_mat_11_3 = _mm256_madd_epi16(iacc_mat_11_3, scale_2367_3);
+                    iacc_mat_00 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_00, scale_0145_2, iacc_mat_00_2);
+                    iacc_mat_01 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_01, scale_2367_2, iacc_mat_01_2);
+                    iacc_mat_10 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_10, scale_0145_2, iacc_mat_10_2);
+                    iacc_mat_11 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_11, scale_2367_2, iacc_mat_11_2);
 
-                    iacc_mat_00_4 = _mm256_madd_epi16(iacc_mat_00_4, scale_0145_4);
-                    iacc_mat_01_4 = _mm256_madd_epi16(iacc_mat_01_4, scale_2367_4);
-                    iacc_mat_10_4 = _mm256_madd_epi16(iacc_mat_10_4, scale_0145_4);
-                    iacc_mat_11_4 = _mm256_madd_epi16(iacc_mat_11_4, scale_2367_4);
+                    iacc_mat_00 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_00, scale_0145_3, iacc_mat_00_3);
+                    iacc_mat_01 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_01, scale_2367_3, iacc_mat_01_3);
+                    iacc_mat_10 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_10, scale_0145_3, iacc_mat_10_3);
+                    iacc_mat_11 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_11, scale_2367_3, iacc_mat_11_3);
 
-                    iacc_mat_00_5 = _mm256_madd_epi16(iacc_mat_00_5, scale_0145_5);
-                    iacc_mat_01_5 = _mm256_madd_epi16(iacc_mat_01_5, scale_2367_5);
-                    iacc_mat_10_5 = _mm256_madd_epi16(iacc_mat_10_5, scale_0145_5);
-                    iacc_mat_11_5 = _mm256_madd_epi16(iacc_mat_11_5, scale_2367_5);
+                    iacc_mat_00 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_00, scale_0145_4, iacc_mat_00_4);
+                    iacc_mat_01 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_01, scale_2367_4, iacc_mat_01_4);
+                    iacc_mat_10 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_10, scale_0145_4, iacc_mat_10_4);
+                    iacc_mat_11 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_11, scale_2367_4, iacc_mat_11_4);
 
-                    iacc_mat_00_6 = _mm256_madd_epi16(iacc_mat_00_6, scale_0145_6);
-                    iacc_mat_01_6 = _mm256_madd_epi16(iacc_mat_01_6, scale_2367_6);
-                    iacc_mat_10_6 = _mm256_madd_epi16(iacc_mat_10_6, scale_0145_6);
-                    iacc_mat_11_6 = _mm256_madd_epi16(iacc_mat_11_6, scale_2367_6);
+                    iacc_mat_00 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_00, scale_0145_5, iacc_mat_00_5);
+                    iacc_mat_01 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_01, scale_2367_5, iacc_mat_01_5);
+                    iacc_mat_10 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_10, scale_0145_5, iacc_mat_10_5);
+                    iacc_mat_11 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_11, scale_2367_5, iacc_mat_11_5);
 
-                    iacc_mat_00_7 = _mm256_madd_epi16(iacc_mat_00_7, scale_0145_7);
-                    iacc_mat_01_7 = _mm256_madd_epi16(iacc_mat_01_7, scale_2367_7);
-                    iacc_mat_10_7 = _mm256_madd_epi16(iacc_mat_10_7, scale_0145_7);
-                    iacc_mat_11_7 = _mm256_madd_epi16(iacc_mat_11_7, scale_2367_7);
+                    iacc_mat_00 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_00, scale_0145_6, iacc_mat_00_6);
+                    iacc_mat_01 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_01, scale_2367_6, iacc_mat_01_6);
+                    iacc_mat_10 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_10, scale_0145_6, iacc_mat_10_6);
+                    iacc_mat_11 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_11, scale_2367_6, iacc_mat_11_6);
 
-                    __m256i iacc_mat_00 = _mm256_add_epi32(_mm256_add_epi32(_mm256_add_epi32(iacc_mat_00_0, iacc_mat_00_1), _mm256_add_epi32(iacc_mat_00_2, iacc_mat_00_3)), _mm256_add_epi32(_mm256_add_epi32(iacc_mat_00_4, iacc_mat_00_5), _mm256_add_epi32(iacc_mat_00_6, iacc_mat_00_7)));
-                    __m256i iacc_mat_01 = _mm256_add_epi32(_mm256_add_epi32(_mm256_add_epi32(iacc_mat_01_0, iacc_mat_01_1), _mm256_add_epi32(iacc_mat_01_2, iacc_mat_01_3)), _mm256_add_epi32(_mm256_add_epi32(iacc_mat_01_4, iacc_mat_01_5), _mm256_add_epi32(iacc_mat_01_6, iacc_mat_01_7)));
-                    __m256i iacc_mat_10 = _mm256_add_epi32(_mm256_add_epi32(_mm256_add_epi32(iacc_mat_10_0, iacc_mat_10_1), _mm256_add_epi32(iacc_mat_10_2, iacc_mat_10_3)), _mm256_add_epi32(_mm256_add_epi32(iacc_mat_10_4, iacc_mat_10_5), _mm256_add_epi32(iacc_mat_10_6, iacc_mat_10_7)));
-                    __m256i iacc_mat_11 = _mm256_add_epi32(_mm256_add_epi32(_mm256_add_epi32(iacc_mat_11_0, iacc_mat_11_1), _mm256_add_epi32(iacc_mat_11_2, iacc_mat_11_3)), _mm256_add_epi32(_mm256_add_epi32(iacc_mat_11_4, iacc_mat_11_5), _mm256_add_epi32(iacc_mat_11_6, iacc_mat_11_7)));
+                    iacc_mat_00 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_00, scale_0145_7, iacc_mat_00_7);
+                    iacc_mat_01 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_01, scale_2367_7, iacc_mat_01_7);
+                    iacc_mat_10 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_10, scale_0145_7, iacc_mat_10_7);
+                    iacc_mat_11 = mul_sum_us16_pairs_acc_int32x8(iacc_mat_11, scale_2367_7, iacc_mat_11_7);
 
                     // Straighten out to make 4 row vectors
                     __m256i iacc_row_0 = _mm256_blend_epi32(iacc_mat_00, _mm256_shuffle_epi32(iacc_mat_01, 78), 204);
